@@ -11,14 +11,14 @@ operations run through polkit (pkexec).
 from __future__ import annotations
 
 import gettext
-from dataclasses import dataclass
-from datetime import datetime
 import json
 import os
 import shlex
 import sys
 import tempfile
 import threading
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import gi
@@ -37,7 +37,7 @@ from fedora_store import repo  # noqa: E402
 from fedora_store.catalog import ORIGIN_LABELS, Package  # noqa: E402
 
 APP_ID = "io.github.fedorastore.FedoraStore"
-APP_VERSION = "0.1.2"
+APP_VERSION = "0.1.3"
 _ = gettext.gettext
 
 
