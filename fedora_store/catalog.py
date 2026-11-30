@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
+ORIGIN_LABELS = {"Fedora": "DNF", "Terra": "Terra", "COPR": "COPR", "Flatpak": "Flatpak"}
+
 
 @dataclass
 class Package:
@@ -30,6 +32,4 @@ class Package:
 
     @property
     def origin(self) -> str:
-        return {"Fedora": "DNF", "Terra": "Terra", "COPR": "COPR", "Flatpak": "Flatpak"}.get(
-            self.source, self.source or "DNF"
-        )
+        return ORIGIN_LABELS.get(self.source, self.source or "DNF")

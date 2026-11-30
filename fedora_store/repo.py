@@ -106,7 +106,7 @@ def refresh_upgrades() -> list[dict]:
 
 
 def transaction_plan(operation: str, names: list[str]) -> str:
-    """Return DNF's proposed transaction as text, without applying anything."""
+    """Return DNF's proposed transaction as text, raising on a failed dry run."""
     if not names:
         return ""
     process = subprocess_(["dnf", "-C", operation, "--assumeno", *names], timeout=180)
@@ -117,6 +117,10 @@ def transaction_plan(operation: str, names: list[str]) -> str:
         "Nothing to do", "Nada para fazer", "Nada a fazer",
     )
     if not any(marker in text for marker in markers):
+        stderr = (process.stderr or "").strip()
+        if process.returncode != 0:
+            lines = (stderr or text).splitlines()
+            raise RuntimeError(lines[-1][:160] if lines else f"dnf retornou {process.returncode}")
         return ""
     # DNF prints the size/accounting sentences on stderr; keep the useful
     # ones (repository chatter and --assumeno noise are dropped).
@@ -141,8 +145,7 @@ def _plan_tail(text: str, limit: int) -> str:
 # Words that mark repository/lock chatter rather than a package section.
 _PLAN_NOISE = (
     "reposit", "verifica", "aguardando", "waiting", "bloqueio", "lock",
-    "falha", "failure", "checking", "carregando", "loading",
-    "resolvendo", "resolving",
+    "checking", "carregando", "loading", "resolvendo", "resolving",
 )
 
 
@@ -690,14 +693,14 @@ class CommandResult:
 
 
 def run_privileged(commands: list[list[str]], timeout: int = 1800) -> CommandResult:
-    """Run privileged commands and collect every failure instead of the first one."""
+    """Run privileged commands, stopping at the first hard failure."""
     result = CommandResult()
     for command in commands:
         try:
             process = subprocess_(command, timeout=timeout)
         except Exception as error:
             result.errors.append(str(error)[:160])
-            continue
+            break
         if process.returncode == 126:
             result.auth_cancelled = True
             break
@@ -707,6 +710,6 @@ def run_privileged(commands: list[list[str]], timeout: int = 1800) -> CommandRes
         if process.returncode != 0:
             lines = (process.stderr or process.stdout or "").strip().splitlines()
             result.errors.append(lines[-1][:160] if lines else f"exit {process.returncode}")
-        else:
-            result.succeeded += 1
+            break
+        result.succeeded += 1
     return result
