@@ -16,12 +16,12 @@ import os
 import re
 import shutil
 import subprocess
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 SEARCH_LINE = re.compile(r"^([\w.+-]+)\.([\w.]+)\t(.*)$")
@@ -50,10 +50,30 @@ def _run(args: list[str], timeout: int = 180) -> list:
     return _list_from(process.stdout)
 
 
-def subprocess_(args: list[str], timeout: int = 180):
-    import subprocess
-
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+def subprocess_(
+    args: list[str],
+    timeout: int = 180,
+    *,
+    text: bool = True,
+    stdin: bytes | None = None,
+    handle: dict | None = None,
+):
+    """Common wrapper for every external command, optionally cancellable."""
+    if handle is not None:
+        process = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=text,
+        )
+        handle["process"] = process
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+    return subprocess.run(args, capture_output=True, text=text, input=stdin, timeout=timeout)
 
 
 def _list_from(stdout: str) -> list:
@@ -85,6 +105,222 @@ def refresh_upgrades() -> list[dict]:
     return rows
 
 
+def transaction_plan(operation: str, names: list[str]) -> str:
+    """Return DNF's proposed transaction as text, without applying anything."""
+    if not names:
+        return ""
+    process = subprocess_(["dnf", "-C", operation, "--assumeno", *names], timeout=180)
+    text = (process.stdout or "").strip()
+    markers = (
+        "Transaction Summary", "Sumário da Transação", "Resumo da transação",
+        "Dependencies resolved", "Resolvendo dependências",
+        "Nothing to do", "Nada para fazer", "Nada a fazer",
+    )
+    if not any(marker in text for marker in markers):
+        return ""
+    # DNF prints the size/accounting sentences on stderr; keep the useful
+    # ones (repository chatter and --assumeno noise are dropped).
+    notes = [
+        line.rstrip() for line in (process.stderr or "").splitlines()
+        if line.strip() and not _is_noise_text(line) and not _is_aborted_text(line)
+    ]
+    if notes:
+        text = f"{text}\n" + "\n".join(notes)
+    return _plan_tail(_trim_plan_noise(text), 12000)
+
+
+def _plan_tail(text: str, limit: int) -> str:
+    """Cut text to its last ``limit`` characters on a line boundary."""
+    if len(text) <= limit:
+        return text
+    tail = text[-limit:]
+    newline = tail.find("\n")
+    return tail[newline + 1:] if newline != -1 else tail
+
+
+# Words that mark repository/lock chatter rather than a package section.
+_PLAN_NOISE = (
+    "reposit", "verifica", "aguardando", "waiting", "bloqueio", "lock",
+    "falha", "failure", "checking", "carregando", "loading",
+    "resolvendo", "resolving",
+)
+
+
+def _is_noise_text(text: str) -> bool:
+    folded = text.casefold()
+    return any(word in folded for word in _PLAN_NOISE)
+
+
+def _is_summary_header(line: str) -> bool:
+    text = line.rstrip(":").strip().casefold()
+    return text.startswith(("sumário", "resumo da transação", "transaction summary"))
+
+
+def _is_noop_marker(line: str) -> bool:
+    text = line.rstrip(".").strip().casefold()
+    return text in ("nada para fazer", "nada a fazer", "nothing to do", "dependencies resolved")
+
+
+def _trim_plan_noise(text: str) -> str:
+    """Drop repository/lock chatter before DNF's package table, and the
+    ``--assumeno`` cancellation line after it."""
+    lines = text.splitlines()
+    start = 0
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if (_is_plan_table_header(stripped) or _section_key(stripped)
+                or _is_summary_header(stripped) or _is_noop_marker(stripped)):
+            start = index
+            break
+    kept = [
+        line for line in lines[start:]
+        if "abortada" not in line.casefold() and "aborted" not in line.casefold()
+    ]
+    return "\n".join(kept).strip()
+
+
+_PLAN_UNITS = {
+    "b": 1,
+    "kb": 1000,
+    "mb": 1000 ** 2,
+    "gb": 1000 ** 3,
+    "kib": 1024,
+    "mib": 1024 ** 2,
+    "gib": 1024 ** 3,
+    "tib": 1024 ** 4,
+}
+
+
+@dataclass
+class PlanRow:
+    name: str
+    version: str
+    repo: str
+    size: str = ""
+    size_bytes: int | None = None
+
+
+@dataclass
+class PlanSection:
+    key: str
+    title: str
+    rows: list[PlanRow] = field(default_factory=list)
+
+
+@dataclass
+class Plan:
+    sections: list[PlanSection] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def total_count(self) -> int:
+        return sum(len(section.rows) for section in self.sections)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(row.size_bytes or 0 for section in self.sections for row in section.rows)
+
+
+def _is_plan_table_header(line: str) -> bool:
+    return line.startswith(("Pacote", "Package")) and ("Tamanho" in line or "Size" in line)
+
+
+def _section_key(header: str) -> str | None:
+    """Map a DNF section header (English or Portuguese) to a stable key."""
+    text = header.rstrip(":").strip().casefold()
+    if _is_noise_text(text):
+        return None
+    if text.startswith(("install", "instal")):
+        base = "install"
+    elif text.startswith(("upgrad", "atualiz")):
+        base = "upgrade"
+    elif text.startswith("remov"):
+        base = "remove"
+    elif text.startswith(("replac", "substitu")):
+        base = "replace"
+    else:
+        return None
+    return f"{base}_deps" if "depend" in text else base
+
+
+def _parse_plan_row(line: str) -> PlanRow | None:
+    parts = line.split()
+    if len(parts) < 4 or not line[:1].isspace():
+        return None
+    # Expected shape: ``name arch evr repository [size unit]``.
+    if not re.fullmatch(r"[\w.+~-]+", parts[1]) or ":" not in parts[2]:
+        return None
+    if not re.fullmatch(r"[\w.+~-]+", parts[0]):
+        return None
+    size = ""
+    size_bytes: int | None = None
+    rest = parts[4:]
+    if len(rest) >= 2 and _is_number(rest[0]) and rest[1].casefold() in _PLAN_UNITS:
+        size = f"{rest[0]} {rest[1]}"
+        size_bytes = round(float(rest[0]) * _PLAN_UNITS[rest[1].casefold()])
+    elif len(rest) == 1 and _is_number(rest[0]):
+        size = f"{rest[0]} B"
+        size_bytes = int(float(rest[0]))
+    return PlanRow(name=parts[0], version=parts[2], repo=parts[3], size=size,
+                   size_bytes=size_bytes)
+
+
+def _is_number(token: str) -> bool:
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
+def parse_transaction_plan(text: str) -> Plan:
+    """Turn DNF's dry-run output into sections, rows and summary notes."""
+    plan = Plan()
+    current: PlanSection | None = None
+    seen_summary = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or _is_plan_table_header(stripped):
+            continue
+        if stripped.endswith(":"):
+            if _is_summary_header(stripped):
+                seen_summary = True
+                current = None
+                continue
+            key = _section_key(stripped)
+            current = PlanSection(key=key, title=stripped.rstrip(":").strip()) if key else None
+            if current is not None:
+                plan.sections.append(current)
+            continue
+        row = _parse_plan_row(line)
+        if row is not None:
+            if current is None:
+                current = PlanSection(key="other", title="")
+                plan.sections.append(current)
+            current.rows.append(row)
+            continue
+        # Summary sentences ("… 3 GiB adicionais serão utilizados."); count
+        # lines such as ``Instalando: 12 pacotes`` do not end a sentence.
+        if seen_summary and stripped.endswith(".") and not _is_noise_text(stripped) \
+                and not _is_aborted_text(stripped):
+            plan.notes.append(stripped)
+    if not plan.sections and not plan.notes:
+        # Nothing to do: the whole (already trimmed) text is the message.
+        for line in reversed((text or "").splitlines()):
+            stripped = line.strip()
+            if stripped.endswith(".") and not _is_noise_text(stripped) \
+                    and not _is_aborted_text(stripped):
+                plan.notes.append(stripped)
+                break
+    plan.sections = [section for section in plan.sections if section.rows]
+    return plan
+
+
+def _is_aborted_text(text: str) -> bool:
+    folded = text.casefold()
+    return "abortada" in folded or "aborted" in folded
+
+
 def available_all() -> list[dict]:
     return _run(["list", "--available", "--json"], timeout=300)
 
@@ -103,10 +339,9 @@ def _local_rpm_icon(archive: Path) -> str:
     cache.mkdir(parents=True, exist_ok=True)
     target = cache / f"{hashlib.sha256((str(archive) + member).encode()).hexdigest()}{Path(member).suffix}"
     if not target.exists():
-        source = subprocess.Popen(["rpm2cpio", str(archive)], stdout=subprocess.PIPE)
-        extracted = subprocess.run(["cpio", "--quiet", "-i", "--to-stdout", f".{member}"],
-                                   stdin=source.stdout, capture_output=True, timeout=30)
-        source.wait(timeout=30)
+        source = subprocess_(["rpm2cpio", str(archive)], timeout=30, text=False)
+        extracted = subprocess_(["cpio", "--quiet", "-i", "--to-stdout", f".{member}"],
+                                timeout=30, text=False, stdin=source.stdout)
         if extracted.returncode or not extracted.stdout:
             return ""
         target.write_bytes(extracted.stdout)
@@ -128,17 +363,10 @@ def local_rpm_metadata(path: str | Path) -> dict[str, str]:
 
 
 def search(term: str, handle: dict | None = None) -> list[dict]:
-    import subprocess
-
-    process = subprocess.Popen(["dnf", "-C", "search", term], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    if handle is not None:
-        handle["process"] = process
-    try:
-        lines = process.stdout.readlines()
-    except Exception:
-        lines = []
-    if process.poll() is None:
-        process.kill()
+    process = subprocess_(["dnf", "-C", "search", term], handle=handle)
+    if process.returncode not in (0, 1):
+        raise RuntimeError((process.stderr or process.stdout or "dnf search falhou").strip())
+    lines = (process.stdout or "").splitlines()
     results: list[dict] = []
     seen: set[str] = set()
     for line in lines:
@@ -371,18 +599,23 @@ def info_rows(name: str) -> list[tuple[str, str, str]]:
     return rows
 
 
+FEDORA_REPOS = {
+    "fedora", "fedora-source", "fedora-debuginfo", "updates", "updates-source",
+    "updates-debuginfo", "updates-testing", "updates-testing-source", "rawhide", "rawhide-source",
+}
+
+
 def repo_label(repo_id: str) -> str:
-    if str(repo_id).startswith("copr"):
+    text = str(repo_id).strip()
+    if not text or text in FEDORA_REPOS:
+        return "Fedora"
+    if text.startswith("copr"):
         return "COPR"
-    if repo_id == "terra":
+    if text == "terra" or text.startswith("terra-"):
         return "Terra"
-    if repo_id == "flathub":
+    if text == "flathub":
         return "Flatpak"
-    return "Fedora"
-
-
-def source_from_repo(repo_id: str) -> str:
-    return repo_label(repo_id)
+    return text
 
 
 def app_icon_candidates(name: str) -> list[str]:
@@ -446,13 +679,34 @@ def fancy_app_filter(packages: list[dict], limit: int | None = 48) -> list[dict]
     return result if limit is None else result[:limit]
 
 
-def threading_worker(function, on_done) -> None:
-    def runner():
-        try:
-            result = function()
-            on_done(result, None)
-        except Exception as error:
-            on_done(None, error)
+@dataclass
+class CommandResult:
+    """Outcome of a sequence of privileged commands."""
 
-    thread = threading.Thread(target=runner, daemon=True)
-    thread.start()
+    errors: list[str] = field(default_factory=list)
+    succeeded: int = 0
+    auth_cancelled: bool = False
+    auth_failed: bool = False
+
+
+def run_privileged(commands: list[list[str]], timeout: int = 1800) -> CommandResult:
+    """Run privileged commands and collect every failure instead of the first one."""
+    result = CommandResult()
+    for command in commands:
+        try:
+            process = subprocess_(command, timeout=timeout)
+        except Exception as error:
+            result.errors.append(str(error)[:160])
+            continue
+        if process.returncode == 126:
+            result.auth_cancelled = True
+            break
+        if process.returncode == 127:
+            result.auth_failed = True
+            break
+        if process.returncode != 0:
+            lines = (process.stderr or process.stdout or "").strip().splitlines()
+            result.errors.append(lines[-1][:160] if lines else f"exit {process.returncode}")
+        else:
+            result.succeeded += 1
+    return result

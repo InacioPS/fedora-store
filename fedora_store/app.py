@@ -165,7 +165,7 @@ class FedoraStore(Adw.Application):
         self.page = "explore"
         self.detail_package: Package | None = None
         self._detail_packages: dict[str, Package] = {}
-        self.safe = False
+        self._rebuilding = False
         self.busy = False
         self._busy_summary = ""
         self.query = ""
@@ -205,10 +205,13 @@ class FedoraStore(Adw.Application):
         self._flatpak_icon_pending: set[str] = set()
         self.flatpak_ready = False
         self.flatpak_loading = False
+        self.flatpak_failed = False
         self.flatpak_search_rows: list[dict] | None = None
+        self.flatpak_search_failed = False
         self.flatpak_search_query = ""
         self.flatpak_search_loading = False
         self.flatpak_search_token = 0
+        self._flatpak_token = 0
         self._source_settings_path = Path(GLib.get_user_config_dir()) / "fedora-store" / "sources.json"
         self.third_party_sources = self._load_source_preferences()
         self.navigation_mode = self.third_party_sources.get("navigation", "topnav")
@@ -221,6 +224,7 @@ class FedoraStore(Adw.Application):
         self.featured_ready = False
         self.search_token = 0
         self.search_pending = False
+        self.search_failed = False
         self.search_results: list[dict] | None = None
         self.summary_cache: dict[str, str] = {}
         self._search_handle: dict = {}
@@ -584,25 +588,25 @@ class FedoraStore(Adw.Application):
         self._toast(_("Baixando a versão {0}…").format(release["version"]))
 
         def worker() -> None:
-            errors: str | None = None
+            outcome = repo.CommandResult()
             try:
                 dest = Path(tempfile.gettempdir()) / f"fedora-store-{release['version']}.noarch.rpm"
                 rpm_path = repo.download_release_rpm(release["rpm_url"], dest)
-                result = repo.subprocess_(
-                    ["pkexec", "dnf", "install", "-y", str(rpm_path)],
-                    timeout=900,
-                )
-                if result.returncode != 0:
-                    tail = (result.stderr or result.stdout or "").strip().splitlines()[-1:]
-                    errors = tail[0] if tail else f"exit {result.returncode}"
+                outcome = repo.run_privileged(
+                    [["pkexec", "dnf", "install", "-y", str(rpm_path)]], timeout=900)
             except Exception as error:
-                errors = str(error)[:160]
-            GLib.idle_add(self._finish_app_update, errors, release["version"])
+                outcome.errors.append(str(error)[:160])
+            GLib.idle_add(self._finish_app_update, outcome, release["version"])
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_app_update(self, errors: str | None, version: str) -> bool:
+    def _finish_app_update(self, outcome: repo.CommandResult, version: str) -> bool:
         self._update_in_progress = False
+        errors = "; ".join(outcome.errors) if outcome.errors else ""
+        if not errors and outcome.auth_cancelled:
+            errors = _("Autenticação cancelada")
+        elif not errors and outcome.auth_failed:
+            errors = _("Falha de autenticação")
         if errors:
             self._toast(_("A atualização falhou: {0}").format(errors[:130]))
         else:
@@ -643,14 +647,7 @@ class FedoraStore(Adw.Application):
 
     def _apply_core(self, installed_rows, upgrade_rows, repos_rows, refresh_error: str = "") -> bool:
         self._core_loading = False
-        if installed_rows or not self.packages_installed:
-            self.packages_installed = {row["name"]: row for row in installed_rows}
-        if upgrade_rows or not self.packages_upgrades:
-            self.packages_upgrades = list(upgrade_rows)
-        if repos_rows or not self.repos:
-            self.repos = list(repos_rows)
-        self._featured_view_key = None
-        self._featured_view_rows = []
+        self._apply_core_state(installed_rows, upgrade_rows, repos_rows)
         self.ready = True
         self._update_badge()
         self.render_page()
@@ -667,6 +664,40 @@ class FedoraStore(Adw.Application):
         if refresh_error:
             self._toast(_("Não foi possível verificar atualizações novas; exibindo o cache do DNF."))
         return False
+
+    def _apply_core_state(self, installed_rows, upgrade_rows, repos_rows) -> None:
+        """Replace authoritative DNF state; an empty list is a valid result.
+
+        Only the callers that successfully read DNF reach here. Guarding the
+        assignment with ``if rows`` left stale upgrades on screen after an
+        update and stale installed packages after a removal.
+        """
+        self.packages_installed = {row["name"]: row for row in installed_rows}
+        self.packages_upgrades = list(upgrade_rows)
+        self.repos = list(repos_rows)
+        self._featured_view_key = None
+        self._featured_view_rows = []
+        self._detail_packages.clear()
+        self._sync_detail_state()
+
+    def _sync_detail_state(self) -> None:
+        """Refresh the open detail's action from current state, without a restart."""
+        package = self.detail_package
+        if not package:
+            return
+        if package.source == "Flatpak":
+            installed_row = self.flatpak_installed.get(package.flatpak_id, {})
+            package.installed_version = installed_row.get("version") or None
+            return
+        installed_row = self.packages_installed.get(package.name)
+        upgrade_row = next((u for u in self.packages_upgrades if u["name"] == package.name), None)
+        package.installed_version = installed_row.get("evr") if installed_row else None
+        package.update_version = upgrade_row.get("evr") if upgrade_row else None
+        if upgrade_row:
+            package.version = upgrade_row.get("evr", package.version)
+            package.repo_id = upgrade_row.get("repository", package.repo_id)
+        elif installed_row:
+            package.repo_id = installed_row.get("repository", package.repo_id)
 
     def _core_failed(self, error) -> bool:
         self._core_loading = False
@@ -688,26 +719,36 @@ class FedoraStore(Adw.Application):
         return False
 
     def _load_flatpak_catalog(self) -> None:
-        if self.flatpak_loading or self.flatpak_ready:
+        if self.flatpak_ready:
             return
+        self._flatpak_token += 1
+        token = self._flatpak_token
         self.flatpak_loading = True
 
         def worker() -> None:
+            failed = False
             try:
                 rows = repo.flathub_catalog()
                 installed = repo.flatpak_installed()
             except Exception:
-                rows, installed = [], {}
-            GLib.idle_add(self._finish_flatpak_catalog, rows, installed)
+                rows, installed = [], dict(self.flatpak_installed)
+                failed = True
+            GLib.idle_add(self._finish_flatpak_catalog, rows, installed, failed, token)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_flatpak_catalog(self, rows: list[dict], installed: dict[str, dict]) -> bool:
+    def _finish_flatpak_catalog(self, rows: list[dict], installed: dict[str, dict], failed: bool = False,
+                                token: int | None = None) -> bool:
+        if token is not None and token != self._flatpak_token:
+            return False
         self.flatpak_rows = rows
         self.flatpak_installed = installed
         self.flatpak_loading = False
+        self.flatpak_failed = failed
         self.flatpak_ready = True
-        if self.page == "explore" and self.filter_source == "Flatpak":
+        self._detail_packages.clear()
+        self._sync_detail_state()
+        if self.detail_package or (self.page == "explore" and self.filter_source == "Flatpak"):
             self.render_page()
         return False
 
@@ -717,26 +758,36 @@ class FedoraStore(Adw.Application):
         token = self.flatpak_search_token
         self.flatpak_search_query = query.casefold()
         self.flatpak_search_rows = None
+        self.flatpak_search_failed = False
         self.flatpak_search_loading = True
         self.render_page()
 
         def worker() -> None:
+            failed = False
             try:
                 rows = repo.flathub_search(query)
             except Exception:
                 rows = []
-            GLib.idle_add(self._finish_flatpak_search, token, rows)
+                failed = True
+            GLib.idle_add(self._finish_flatpak_search, token, rows, failed)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_flatpak_search(self, token: int, rows: list[dict]) -> bool:
+    def _finish_flatpak_search(self, token: int, rows: list[dict], failed: bool = False) -> bool:
         if token != self.flatpak_search_token:
             return False
         self.flatpak_search_rows = rows
+        self.flatpak_search_failed = failed
         self.flatpak_search_loading = False
         if self.page == "explore" and self.filter_source == "Flatpak":
             self.render_page()
         return False
+
+    def _retry_flatpak_catalog(self, *_args: object) -> None:
+        self.flatpak_ready = False
+        self.flatpak_failed = False
+        self.flatpak_search_failed = False
+        self.render_page()
 
     def _update_badge(self) -> None:
         count = self._updates_count()
@@ -1041,11 +1092,12 @@ class FedoraStore(Adw.Application):
         self._toast(_("Aguarde a autorização do sistema para ativar a fonte."))
 
         def worker() -> None:
-            try:
-                result = repo.subprocess_(args, timeout=900)
-                error = "" if result.returncode == 0 else (result.stderr or result.stdout or "").strip()[-160:]
-            except Exception as exception:
-                error = str(exception)[:160]
+            outcome = repo.run_privileged([args], timeout=900)
+            error = "; ".join(outcome.errors) if outcome.errors else ""
+            if not error and outcome.auth_cancelled:
+                error = _("Autenticação cancelada")
+            elif not error and outcome.auth_failed:
+                error = _("Falha de autenticação")
             GLib.idle_add(self._finish_source_enable, key, switch, error)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1117,7 +1169,7 @@ class FedoraStore(Adw.Application):
         if not self.main_box:
             return
         self._focus_attr = self._focus_attr_now()
-        self.safe = True
+        self._rebuilding = True
         self._refresh_topbar_search()
         self._clear(self.main_box)
         view = Adw.ToolbarView()
@@ -1180,7 +1232,7 @@ class FedoraStore(Adw.Application):
             "settings": self._settings,
             "local": self._local_rpm_page,
         }
-        self.safe = False
+        self._rebuilding = False
         if self.detail_package:
             self._render_detail(body)
         elif self.copr_package_project:
@@ -1210,9 +1262,9 @@ class FedoraStore(Adw.Application):
     def _search_entry(self, placeholder: str, attr: str) -> Gtk.SearchEntry:
         entry = Gtk.SearchEntry(placeholder_text=placeholder)
         entry.add_css_class("fs-search")
-        self.safe = True
+        self._rebuilding = True
         entry.set_text(getattr(self, attr) or "")
-        self.safe = False
+        self._rebuilding = False
         entry.connect("activate", self._entry_activate, attr)
         entry.connect("stop-search", self._entry_stop, attr)
         self._search_entries[attr] = entry
@@ -1243,7 +1295,7 @@ class FedoraStore(Adw.Application):
         return None
 
     def _entry_activate(self, entry: Gtk.SearchEntry, attr: str) -> None:
-        if self.safe:
+        if self._rebuilding:
             return
         text = entry.get_text().strip()
         setattr(self, attr, text.casefold())
@@ -1273,7 +1325,7 @@ class FedoraStore(Adw.Application):
         self._begin_search(text)
 
     def _entry_stop(self, entry: Gtk.SearchEntry, attr: str) -> None:
-        if self.safe:
+        if self._rebuilding:
             return
         setattr(self, attr, "")
         if attr == "query":
@@ -1326,8 +1378,9 @@ class FedoraStore(Adw.Application):
         origin = package.origin
         label = Gtk.Label(label=origin, xalign=0)
         label.add_css_class("fs-origin")
-        key = {"DNF": "dnf", "Terra": "terra", "Flatpak": "flatpak"}.get(origin, "copr")
-        label.add_css_class(f"fs-origin-{key}")
+        key = {"DNF": "dnf", "Terra": "terra", "COPR": "copr", "Flatpak": "flatpak"}.get(origin)
+        if key:
+            label.add_css_class(f"fs-origin-{key}")
         return label
 
     # ---------- Search ----------
@@ -1346,17 +1399,19 @@ class FedoraStore(Adw.Application):
             except Exception:
                 pass
         self.search_pending = True
+        self.search_failed = False
         self.search_results = None
         if self.page == "explore":
             self.render_page()
 
         def worker():
             rows = []
+            failed = False
             try:
                 rows = repo.search(query, handle=self._search_handle)
             except Exception:
-                rows = []
-            GLib.idle_add(self._finish_search, token, query.casefold(), rows)
+                failed = True
+            GLib.idle_add(self._finish_search, token, query.casefold(), rows, failed)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1394,10 +1449,11 @@ class FedoraStore(Adw.Application):
             self.render_page()
         return False
 
-    def _finish_search(self, token: int, query: str, rows: list[dict]) -> bool:
+    def _finish_search(self, token: int, query: str, rows: list[dict], failed: bool = False) -> bool:
         if token != self.search_token:
             return False
         self.search_pending = False
+        self.search_failed = failed
         self.search_results = rows
         for row in rows:
             self.summary_cache[row["name"]] = row["summary"]
@@ -1513,11 +1569,20 @@ class FedoraStore(Adw.Application):
                 if not query or query in f"{row['name']} {row['summary']} {row['flatpak_id']}".casefold()
             ]
         if not rows:
-            body.append(self._state_card(
-                _("Nenhum aplicativo encontrado"),
-                _("O Flathub não retornou aplicativos para esta busca."),
-                icon="system-search-symbolic",
-            ))
+            if self.flatpak_search_failed or self.flatpak_failed:
+                body.append(self._state_card(
+                    _("Falha ao consultar o Flathub"),
+                    _("Não foi possível consultar o catálogo público. Verifique a conexão e tente novamente."),
+                    icon="network-error-symbolic",
+                    action_label=_("Tentar novamente"),
+                    callback=self._retry_flatpak_catalog,
+                ))
+            else:
+                body.append(self._state_card(
+                    _("Nenhum aplicativo encontrado"),
+                    _("O Flathub não retornou aplicativos para esta busca."),
+                    icon="system-search-symbolic",
+                ))
             return
         packages = []
         for row in rows:
@@ -1540,6 +1605,15 @@ class FedoraStore(Adw.Application):
     def _explore_search(self, body: Gtk.Box) -> None:
         if self.search_pending and self.search_results is None:
             body.append(self._state_card(_("Buscando"), _("Consultando o DNF por “{0}”…").format(self.query), spinner=True))
+            return
+        if self.search_failed:
+            body.append(self._state_card(
+                _("Falha na consulta ao DNF"),
+                _("Não foi possível consultar os repositórios. Verifique o cache do DNF e tente novamente."),
+                icon="dialog-error-symbolic",
+                action_label=_("Tentar novamente"),
+                callback=lambda *_: self._begin_search(self.query),
+            ))
             return
         rows = self.search_results or []
         cards = []
@@ -1806,10 +1880,7 @@ class FedoraStore(Adw.Application):
         self._open_copr_project_packages(Gtk.Button(), owner, project_name, full_name)
 
     def _enable_copr_project(self, _button: Gtk.Widget, project: str) -> None:
-        if not project or "/" not in project:
-            self._toast(_("Projeto COPR inválido."))
-            return
-        GLib.idle_add(self._run_copr_toggle, project, True)
+        self._confirm_copr_toggle(project, True)
 
     def _reload_data(self, *_args: object) -> None:
         self.featured_ready = False
@@ -1883,7 +1954,7 @@ class FedoraStore(Adw.Application):
         return rows
 
     def _filter_toggled(self, button: Gtk.ToggleButton, source: str) -> None:
-        if self.safe or not button.get_active() or source == self.filter_source:
+        if self._rebuilding or not button.get_active() or source == self.filter_source:
             return
         self.filter_source = source
         self._featured_view_key = None
@@ -1894,7 +1965,7 @@ class FedoraStore(Adw.Application):
         self.render_page()
 
     def _sort_changed(self, dropdown: Gtk.DropDown, _param: object) -> None:
-        if self.safe:
+        if self._rebuilding:
             return
         self.sort_mode = dropdown.get_selected()
         self._featured_view_key = None
@@ -1902,7 +1973,7 @@ class FedoraStore(Adw.Application):
         self.render_page()
 
     def _view_toggled(self, button: Gtk.ToggleButton, mode: str) -> None:
-        if self.safe or not button.get_active() or mode == self.view_mode:
+        if self._rebuilding or not button.get_active() or mode == self.view_mode:
             return
         self.view_mode = mode
         self.render_page()
@@ -2088,6 +2159,212 @@ class FedoraStore(Adw.Application):
             return _("Remover")
         return _("Instalar")
 
+    def _operation_summary(self, packages: list[Package], *, dnf_note: bool = True) -> str:
+        grouped: dict[str, list[Package]] = {}
+        for package in packages:
+            grouped.setdefault(self._operation(package), []).append(package)
+        lines: list[str] = []
+        for operation in (_("Atualizar"), _("Instalar"), _("Remover")):
+            group = grouped.get(operation) or []
+            if not group:
+                continue
+            lines.append(_("{0} ({1})").format(operation, len(group)) + ":")
+            # The plan panel lists every package; the body only echoes the
+            # user's own selection, so long lists are trimmed hard.
+            shown = group if len(group) <= 4 else group[:2]
+            for package in shown:
+                version = package.update_version or package.version or package.installed_version or "—"
+                lines.append(f"  • {package.name} {version} — {package.origin} ({package.repo_id or package.origin})")
+            if len(group) > len(shown):
+                lines.append(_("  … e mais {0}").format(len(group) - len(shown)))
+        lines.append("")
+        lines.append(
+            _("O DNF resolverá as dependências; a transação será autorizada pelo Polkit.")
+            if dnf_note
+            else _("A transação será autorizada pelo Polkit.")
+        )
+        return "\n".join(lines)
+
+    def _confirm(
+        self, title: str, message: str, confirm_label: str, callback, *, dangerous: bool = False
+    ) -> Adw.AlertDialog | None:
+        if not self.window:
+            return None
+        dialog = Adw.AlertDialog()
+        dialog.set_heading(title)
+        dialog.set_body(message)
+        dialog.add_response("cancel", _("Cancelar"))
+        dialog.add_response("confirm", confirm_label)
+        if hasattr(Adw, "ResponseAppearance"):
+            dialog.set_response_appearance(
+                "confirm",
+                Adw.ResponseAppearance.DESTRUCTIVE if dangerous else Adw.ResponseAppearance.SUGGESTED,
+            )
+        dialog.set_default_response("cancel")
+        if hasattr(dialog, "set_close_response"):
+            dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_confirm_response, callback)
+        dialog.present(self.window)
+        return dialog
+
+    @staticmethod
+    def _on_confirm_response(_dialog: Adw.AlertDialog, response: str, callback) -> None:
+        if response == "confirm":
+            callback()
+
+    @staticmethod
+    def _split_operations(packages: list[Package]) -> dict[str, list[str]]:
+        return {
+            "upgrade": [p.name for p in packages if p.updatable],
+            "install": [p.name for p in packages if not p.installed and not p.updatable],
+            "remove": [p.name for p in packages if p.installed and not p.updatable],
+        }
+
+    def _plan_loading(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.set_margin_top(4)
+        box.set_hexpand(True)
+        spinner = Gtk.Spinner()
+        spinner.start()
+        label = Gtk.Label(label=_("Calculando o plano de transação…"), xalign=0)
+        label.add_css_class("fs-note")
+        box.append(spinner)
+        box.append(label)
+        return box
+
+    @staticmethod
+    def _plan_caption(text: str) -> Gtk.Label:
+        label = Gtk.Label(label=text, xalign=0, wrap=True)
+        label.add_css_class("fs-note")
+        return label
+
+    def _plan_panel(self, plan: str) -> Gtk.Widget:
+        """Structured, scrollable view of DNF's dry-run proposal."""
+        parsed = repo.parse_transaction_plan(plan)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.set_margin_top(4)
+        if not parsed.sections:
+            for note in parsed.notes or [_("O DNF não propõe alterações nesta transação.")]:
+                outer.append(self._plan_caption(note))
+            return outer
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.add_css_class("card")
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        head.set_margin_top(10)
+        head.set_margin_bottom(4)
+        head.set_margin_start(12)
+        head.set_margin_end(12)
+        title = Gtk.Label(label=_("Plano proposto pelo DNF"), xalign=0)
+        title.add_css_class("fs-bold")
+        title.set_hexpand(True)
+        if parsed.total_count == 1:
+            summary = _("1 pacote")
+        else:
+            summary = _("{0} pacotes").format(parsed.total_count)
+        if parsed.total_bytes:
+            summary = f"{summary} · {self._fmt_bytes(parsed.total_bytes)}"
+        counts = Gtk.Label(label=summary, xalign=1)
+        counts.add_css_class("fs-note")
+        head.append(title)
+        head.append(counts)
+        card.append(head)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        for index, section in enumerate(parsed.sections):
+            heading = Gtk.Label(
+                label=f"{self._section_title(section)} ({len(section.rows)})", xalign=0
+            )
+            heading.add_css_class("fs-kicker")
+            heading.set_margin_top(6 if index else 2)
+            heading.set_margin_bottom(2)
+            heading.set_margin_start(12)
+            heading.set_margin_end(12)
+            content.append(heading)
+            for row in section.rows:
+                content.append(self._plan_row(row))
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_overlay_scrolling(False)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_max_content_height(320)
+        scroll.set_child(content)
+        card.append(scroll)
+
+        if parsed.notes:
+            notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            notes.set_margin_top(10)
+            notes.set_margin_bottom(12)
+            notes.set_margin_start(12)
+            notes.set_margin_end(12)
+            separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+            separator.set_margin_bottom(8)
+            notes.append(separator)
+            for note in parsed.notes:
+                notes.append(self._plan_caption(note))
+            card.append(notes)
+        outer.append(card)
+        return outer
+
+    @staticmethod
+    def _section_title(section: repo.PlanSection) -> str:
+        titles = {
+            "install": _("Instalando"),
+            "install_deps": _("Instalando dependências"),
+            "upgrade": _("Atualizando"),
+            "upgrade_deps": _("Atualizando dependências"),
+            "remove": _("Removendo"),
+            "remove_deps": _("Removendo dependências"),
+            "replace": _("Substituindo"),
+            "replace_deps": _("Substituindo dependências"),
+        }
+        return titles.get(section.key) or section.title or _("Pacotes")
+
+    @staticmethod
+    def _fmt_bytes(value: int | None) -> str:
+        if not value:
+            return ""
+        for unit, div in (("GiB", 1024 ** 3), ("MiB", 1024 ** 2), ("KiB", 1024)):
+            if value >= div:
+                return f"{value / div:.1f} {unit}"
+        return f"{value} B"
+
+    @staticmethod
+    def _plan_row(row: repo.PlanRow) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.set_margin_top(3)
+        box.set_margin_bottom(3)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        text.set_hexpand(True)
+        name = Gtk.Label(label=row.name, xalign=0)
+        name.set_ellipsize(Pango.EllipsizeMode.END)
+        name.add_css_class("fs-copr-package")
+        version = row.version[2:] if row.version.startswith("0:") else row.version
+        subtitle = " · ".join(part for part in (version, row.repo) if part)
+        detail = Gtk.Label(label=subtitle, xalign=0)
+        detail.set_ellipsize(Pango.EllipsizeMode.END)
+        detail.add_css_class("fs-note")
+        text.append(name)
+        text.append(detail)
+        size = Gtk.Label(label=row.size, xalign=1)
+        size.add_css_class("fs-note")
+        box.append(text)
+        box.append(size)
+        return box
+
+    def _append_transaction_plan(self, dialog: Adw.AlertDialog, base: str, plan: str) -> bool:
+        if hasattr(dialog, "set_extra_child"):
+            dialog.set_extra_child(self._plan_panel(plan) if plan else self._plan_caption(
+                _("Não foi possível calcular a prévia da transação.")))
+            return False
+        if plan:
+            dialog.set_body(f"{base}\n\n{_('Plano proposto pelo DNF:')}\n{plan[-1800:]}")
+        return False
+
     def _open_detail(self, _controller: Gtk.GestureClick, _presses: int, _x: float, _y: float, package: Package) -> None:
         self.detail_package = package
         self.render_page()
@@ -2172,7 +2449,7 @@ class FedoraStore(Adw.Application):
         listbox.set_selection_mode(Gtk.SelectionMode.NONE)
         listbox.add_css_class("card")
         listbox.add_css_class("boxed-list")
-        self.safe = True
+        self._rebuilding = True
         for package in packages:
             row = Gtk.Box(spacing=14)
             row.set_margin_top(14)
@@ -2206,7 +2483,7 @@ class FedoraStore(Adw.Application):
             note = Gtk.Label(label=_("Mostrando os {0} primeiros de {1} pacotes — use a busca ou os filtros para refinar.").format(len(packages), total), xalign=0, wrap=True)
             note.add_css_class("dim-label")
             body.append(note)
-        self.safe = False
+        self._rebuilding = False
 
     def _installed_packages(self) -> list[Package]:
         packages: list[Package] = []
@@ -2233,7 +2510,7 @@ class FedoraStore(Adw.Application):
         return packages
 
     def _installed_source_changed(self, dropdown: Gtk.DropDown, _param: object) -> None:
-        if self.safe:
+        if self._rebuilding:
             return
         self.installed_source = dropdown.get_selected()
         self.render_page()
@@ -2450,8 +2727,17 @@ class FedoraStore(Adw.Application):
         body.append(rows)
 
     def _install_local_rpm(self, _button: Gtk.Button) -> None:
-        if self.local_rpm and not self.busy:
-            self._run_root(["pkexec", "dnf", "install", "-y", self.local_rpm["path"]], _("Pacote local instalado"), "data")
+        if not self.local_rpm or self.busy:
+            return
+        data = self.local_rpm
+        message = _(
+            "Pacote: {0} {1}\nArquitetura: {2}\nOrigem: arquivo RPM local\n\n"
+            "O DNF resolverá as dependências e poderá propor remoções adicionais. "
+            "A instalação solicitará autorização pelo Polkit."
+        ).format(data["name"], data["version"], data["arch"])
+        self._confirm(_("Instalar RPM local"), message, _("Instalar"), lambda: self._run_root(
+            ["pkexec", "dnf", "install", "-y", data["path"]], _("Pacote local instalado")),
+            dangerous=True)
 
     def _update_all(self, *_args: object) -> None:
         self._apply(self._update_packages())
@@ -2565,7 +2851,7 @@ class FedoraStore(Adw.Application):
         cart.add_css_class("card")
         cart.add_css_class("boxed-list")
         for repository in system_repos:
-            cart.append(self._repo_row(repository, copr=False))
+            cart.append(self._repo_row(repository))
         body.append(cart)
 
     # ---------- COPR ----------
@@ -2597,7 +2883,7 @@ class FedoraStore(Adw.Application):
             elif self.copr_projects_data is None:
                 body.append(self._state_card(
                     _("Buscando no COPR"),
-                    _("Pesquisando projetos na API do Fedora…"),
+                    _("Pesquisando projetos na API comunitária do COPR…"),
                     spinner=True,
                 ))
             elif not self.copr_projects_data:
@@ -2683,13 +2969,13 @@ class FedoraStore(Adw.Application):
 
     def _copr_loaded(self, project: str, data: dict) -> bool:
         self._copr_loading.discard(project)
-        self._copr_expanded[project] = data
         row = self._copr_rows.get(project)
         if row is not None:
             try:
                 self._fill_copr_expander(row, project, data)
-            except Exception:
-                pass
+            except Exception as error:
+                self._toast(_("Não foi possível exibir os pacotes do COPR: {0}").format(str(error)[:120]))
+        self._copr_expanded[project] = data
         return False
 
     @staticmethod
@@ -2746,7 +3032,7 @@ class FedoraStore(Adw.Application):
             row.add_row(more)
         row.set_subtitle("{0} · {1} · {2}".format(project, package_word, contact or owner))
 
-    def _repo_row(self, repository: dict, copr: bool) -> Gtk.Widget:
+    def _repo_row(self, repository: dict) -> Gtk.Widget:
         row = Gtk.Box(spacing=14)
         row.set_margin_top(14)
         row.set_margin_bottom(14)
@@ -2774,18 +3060,17 @@ class FedoraStore(Adw.Application):
             status.add_css_class("fs-status-off")
             status.set_valign(Gtk.Align.CENTER)
             row.append(status)
-            if copr:
-                enable = Gtk.Button()
-                side = Gtk.Box(spacing=6)
-                side.append(Gtk.Label(label=_("Habilitar")))
-                side.append(Gtk.Image(icon_name="go-next-symbolic"))
-                enable.set_child(side)
-                enable.add_css_class("flat")
-                enable.add_css_class("fs-linkbtn")
-                enable.set_valign(Gtk.Align.CENTER)
-                enable.connect("clicked", self._toggle_repo_action, repository, True)
-                row.append(enable)
-        if copr and repository.get("is_enabled", False):
+            enable = Gtk.Button()
+            side = Gtk.Box(spacing=6)
+            side.append(Gtk.Label(label=_("Habilitar")))
+            side.append(Gtk.Image(icon_name="go-next-symbolic"))
+            enable.set_child(side)
+            enable.add_css_class("flat")
+            enable.add_css_class("fs-linkbtn")
+            enable.set_valign(Gtk.Align.CENTER)
+            enable.connect("clicked", self._toggle_repo_action, repository, True)
+            row.append(enable)
+        if repository.get("is_enabled", False):
             disable = Gtk.Button()
             side = Gtk.Box(spacing=6)
             side.append(Gtk.Label(label=_("Desabilitar")))
@@ -2807,15 +3092,65 @@ class FedoraStore(Adw.Application):
     def _toggle_repo_action(self, _button: Gtk.Widget, repository: dict, enable: bool) -> None:
         identifier = str(repository["id"])
         project = self.copr_owner_project(identifier)
-        if not project:
-            self._toast(_("Apenas repositórios COPR podem ser alternados por aqui."))
+        if project:
+            self._confirm_copr_toggle(project, enable)
+        else:
+            self._confirm_system_repo_toggle(identifier, str(repository["name"]), enable)
+
+    def _confirm_system_repo_toggle(self, identifier: str, name: str, enable: bool) -> None:
+        label = repo.repo_label(identifier)
+        note = (
+            _("Habilitar esta fonte permitirá instalações a partir dela.")
+            if enable
+            else _("Desabilitar esta fonte pode impedir atualizações do sistema.")
+        )
+        message = _(
+            "Repositório: {0}\nIdentificador: {1}\nOrigem: {2}\n\n{3}\n\n"
+            "A alteração solicitará autorização pelo Polkit."
+        ).format(name, identifier, label, note)
+        self._confirm(
+            _("Habilitar repositório") if enable else _("Desabilitar repositório"),
+            message,
+            _("Habilitar") if enable else _("Desabilitar"),
+            lambda: self._run_system_repo_toggle(identifier, enable),
+            dangerous=not enable,
+        )
+
+    def _run_system_repo_toggle(self, identifier: str, enable: bool) -> None:
+        args = [
+            "pkexec", "dnf", "config-manager",
+            "set-enabled" if enable else "set-disabled", identifier,
+        ]
+        self._run_root(args, toast_success=_("Repositório {0}").format(
+            _("habilitado") if enable else _("desabilitado")))
+
+    def _confirm_copr_toggle(self, project: str, enable: bool) -> None:
+        if not project or "/" not in project:
+            self._toast(_("Projeto COPR inválido."))
             return
-        GLib.idle_add(self._run_copr_toggle, project, enable)
+        suffix = project.replace("/", ":")
+        repos = (
+            f"copr:copr.fedorainfracloud.org:{suffix}",
+            f"coprdep:copr.fedorainfracloud.org:{suffix}",
+        )
+        message = _(
+            "Este é um projeto comunitário, não uma fonte oficial do Fedora.\n\n"
+            "Repositórios que serão {0}:\n{1}\n\n"
+            "A alteração solicitará autorização pelo Polkit."
+        ).format(_("habilitados") if enable else _("desabilitados"),
+                 "\n".join(f"  • {repo_id}" for repo_id in repos))
+        self._confirm(
+            _("Habilitar projeto COPR") if enable else _("Desabilitar projeto COPR"),
+            message,
+            _("Habilitar") if enable else _("Desabilitar"),
+            lambda: GLib.idle_add(self._run_copr_toggle, project, enable),
+            dangerous=not enable,
+        )
 
     def _run_copr_toggle(self, project: str, enable: bool) -> bool:
         args = ["pkexec", "dnf", "copr", "enable" if enable else "disable", "-y", project]
-        self._run_root(args, toast_success=_("Fonte comunitária {0}").format(_("habilitada") if enable else _("desabilitada")),
-                       reload_fn="repos")
+        self._run_root(args, toast_success=_("Fonte comunitária {0}").format(
+            _("habilitada") if enable else _("desabilitada")))
         return False
 
     # ---------- Detalhes ----------
@@ -2856,14 +3191,16 @@ class FedoraStore(Adw.Application):
         if not rows:
             return
         installed_evr = package.installed_version
-        if installed_evr is None:
-            evr, repo_id, arch = rows[0]
-        else:
-            evr, repo_id, arch = next((r for r in rows if r[0] != installed_evr), rows[0])
+        candidates = [row for row in rows if row[0] != installed_evr] or rows
+        match = next((row for row in candidates if repo.repo_label(row[1]) == package.source), None)
+        evr, repo_id, arch = match or candidates[0]
         package.version = evr
         package.repo_id = repo_id
         package.arch = arch
         package.source = repo.repo_label(repo_id)
+        package.available_sources = list(dict.fromkeys(
+            repo.repo_label(row[1]) for row in rows if row[1]
+        ))
 
     def _render_detail(self, body: Gtk.Box) -> None:
         package = self.detail_package
@@ -2974,6 +3311,8 @@ class FedoraStore(Adw.Application):
             rows.append((_("ID do aplicativo"), package.flatpak_id))
         if package.arch:
             rows.append((_("Arquitetura"), package.arch))
+        if len(package.available_sources) > 1:
+            rows.append((_("Origens disponíveis"), ", ".join(package.available_sources)))
         for index, (label, value) in enumerate(rows):
             key = Gtk.Label(label=label, xalign=0)
             key.add_css_class("fs-note")
@@ -2987,66 +3326,102 @@ class FedoraStore(Adw.Application):
         body.append(info)
 
     # ---------- Aplicação real ----------
+    def _report_outcome(self, outcome: repo.CommandResult, summary: str) -> None:
+        if outcome.errors:
+            details = "\n".join(f"• {error[:130]}" for error in outcome.errors)
+            if outcome.succeeded:
+                self._toast(_("{0} transação(ões) concluída(s), mas houve falhas:\n{1}").format(
+                    outcome.succeeded, details))
+            else:
+                self._toast(_("A operação falhou:\n{0}").format(details))
+            return
+        if outcome.auth_cancelled or outcome.auth_failed:
+            cancelled = outcome.auth_cancelled
+            label = _("Autenticação cancelada") if cancelled else _("Falha de autenticação")
+            if outcome.succeeded:
+                self._toast(_("{0} após {1} transação(ões) concluída(s).").format(label, outcome.succeeded))
+            else:
+                self._toast(_("{0} — nada foi alterado").format(label))
+            return
+        self._toast(_("{0} concluída com sucesso").format(summary) if summary else _("Concluído com sucesso"))
+
     def _apply_flatpak(self, package: Package) -> None:
         if self.busy or not package.flatpak_id:
             return
+        self._confirm(
+            _("Revisar operação"),
+            self._operation_summary([package], dnf_note=False),
+            _("Aplicar"),
+            lambda: self._perform_flatpak(package),
+            dangerous=package.installed,
+        )
+
+    def _perform_flatpak(self, package: Package) -> None:
         self.busy = True
         operation = self._operation(package)
         self._busy_summary = operation
-        if package.installed:
-            command = ["pkexec", "flatpak", "uninstall", "--system", "-y", package.flatpak_id]
-        else:
-            command = ["pkexec", "flatpak", "install", "--system", "-y", "flathub", package.flatpak_id]
+        command = (
+            ["pkexec", "flatpak", "uninstall", "--system", "-y", package.flatpak_id]
+            if package.installed
+            else ["pkexec", "flatpak", "install", "--system", "-y", "flathub", package.flatpak_id]
+        )
         self._show_progress([package])
 
         def worker() -> None:
-            try:
-                result = repo.subprocess_(command, timeout=1800)
-                if result.returncode == 126:
-                    error = "__auth_cancelled__"
-                elif result.returncode == 127:
-                    error = "__auth_failed__"
-                elif result.returncode:
-                    error = (result.stderr or result.stdout or "").strip()[-160:]
-                else:
-                    error = ""
-            except Exception as exception:
-                error = str(exception)[:160]
-            GLib.idle_add(self._finish_flatpak_action, error)
+            outcome = repo.run_privileged([command], timeout=1800)
+            GLib.idle_add(self._finish_flatpak_action, outcome)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_flatpak_action(self, error: str) -> bool:
+    def _finish_flatpak_action(self, outcome: repo.CommandResult) -> bool:
         self.busy = False
         summary = self._busy_summary
         self._busy_summary = ""
         self.flatpak_ready = False
-        self.detail_package = None
         self._load_flatpak_catalog()
         self.render_page()
-        if error == "__auth_cancelled__":
-            self._toast(_("Autenticação cancelada — nada foi alterado"))
-        elif error == "__auth_failed__":
-            self._toast(_("Falha de autenticação — nada foi alterado"))
-        elif error:
-            self._toast(_("A operação falhou: {0}").format(error))
-        else:
-            self._toast(_("{0} concluída com sucesso").format(summary))
+        self._report_outcome(outcome, summary)
         return False
-
 
     def _apply(self, packages: list[Package]) -> None:
         if not packages or self.busy:
             return
+        message = self._operation_summary(packages)
+        dialog = self._confirm(
+            _("Revisar operação"),
+            message,
+            _("Aplicar"),
+            lambda: self._perform_apply(packages),
+            dangerous=any(self._operation(package) == _("Remover") for package in packages),
+        )
+        if not dialog:
+            return
+        if hasattr(dialog, "set_extra_child"):
+            dialog.set_extra_child(self._plan_loading())
+        operations = self._split_operations(packages)
+
+        def worker() -> None:
+            plans = [
+                repo.transaction_plan(operation, names)
+                for operation, names in operations.items()
+                if names
+            ]
+            GLib.idle_add(self._append_transaction_plan, dialog, message,
+                          "\n".join(plan for plan in plans if plan))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _perform_apply(self, packages: list[Package]) -> None:
         self.busy = True
         self.selected.clear()
         commands: list[list[str]] = []
+        operations = self._split_operations(packages)
         # dnf5's ``install`` is a no-op on already-installed packages, so
         # updates must go through ``upgrade`` (verified: install → "Nada
         # para fazer", upgrade → transaction planned).
-        upgrades = [p.name for p in packages if p.updatable]
-        installs = [p.name for p in packages if not p.installed and not p.updatable]
-        removes = [p.name for p in packages if p.installed and not p.updatable]
+        upgrades = operations["upgrade"]
+        installs = operations["install"]
+        removes = operations["remove"]
         if upgrades:
             commands.append(["pkexec", "dnf", "upgrade", "--refresh", "-y", *upgrades])
         if installs:
@@ -3067,6 +3442,7 @@ class FedoraStore(Adw.Application):
 
     def _refresh_background(self, then_idle) -> None:
         def worker():
+            refresh_error = ""
             try:
                 installed_rows = repo.installed()
                 try:
@@ -3074,9 +3450,10 @@ class FedoraStore(Adw.Application):
                 except Exception:
                     upgrade_rows = repo.upgrades()
                 repos_rows = repo.repos()
-            except Exception:
+            except Exception as error:
                 installed_rows, upgrade_rows, repos_rows = self._rows_snapshot()
-            GLib.idle_add(then_idle, installed_rows, upgrade_rows, repos_rows)
+                refresh_error = str(error)
+            GLib.idle_add(then_idle, installed_rows, upgrade_rows, repos_rows, refresh_error)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3085,51 +3462,23 @@ class FedoraStore(Adw.Application):
 
     def _busy_worker(self, commands: list[list[str]]) -> None:
         def worker():
-            errors: list[str] = []
-            for command in commands:
-                try:
-                    result = repo.subprocess_(command, timeout=1800)
-                    if result.returncode == 126:
-                        errors.append("__auth_cancelled__")
-                        break
-                    if result.returncode == 127:
-                        errors.append("__auth_failed__")
-                        break
-                    if result.returncode != 0:
-                        tail = (result.stderr or result.stdout).strip().splitlines()[-1] if (result.stderr or result.stdout) else ""
-                        if tail:
-                            errors.append(tail)
-                except Exception as error:
-                    errors.append(str(error)[:160])
-            self._refresh_background(lambda *snap: self._finish_busy(errors, *snap))
+            outcome = repo.run_privileged(commands)
+            self._refresh_background(lambda *snap: self._finish_busy(outcome, *snap))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_busy(self, errors: list[str], installed_rows, upgrade_rows, repos_rows) -> bool:
+    def _finish_busy(self, outcome: repo.CommandResult, installed_rows, upgrade_rows, repos_rows,
+                     refresh_error: str = "") -> bool:
         self.busy = False
         summary = self._busy_summary
         self._busy_summary = ""
-        if installed_rows or not self.packages_installed:
-            self.packages_installed = {row["name"]: row for row in installed_rows}
-        if upgrade_rows or not self.packages_upgrades:
-            self.packages_upgrades = list(upgrade_rows)
-        if repos_rows or not self.repos:
-            self.repos = list(repos_rows)
+        self._apply_core_state(installed_rows, upgrade_rows, repos_rows)
         self.selected.clear()
-        self.detail_package = None
         self._update_badge()
         self.render_page()
-        if errors:
-            if errors[0] == "__auth_cancelled__":
-                self._toast(_("Autenticação cancelada — nada foi alterado"))
-            elif errors[0] == "__auth_failed__":
-                self._toast(_("Falha de autenticação — nada foi alterado"))
-            else:
-                self._toast(_("A operação falhou: {0}").format(errors[0][:130]))
-        elif summary:
-            self._toast(_("{0} concluída com sucesso").format(summary))
-        else:
-            self._toast(_("Concluído com sucesso"))
+        self._report_outcome(outcome, summary)
+        if refresh_error:
+            self._toast(_("Não foi possível atualizar o estado após a operação; exibindo os dados anteriores."))
         return False
 
     def _show_progress(self, packages: list[Package]) -> None:
@@ -3183,27 +3532,19 @@ class FedoraStore(Adw.Application):
 
         GLib.timeout_add(220, pulse)
 
-    def _run_root(self, args: list[str], toast_success: str, reload_fn: str) -> None:
+    def _run_root(self, args: list[str], toast_success: str) -> None:
         def worker():
-            errors: list[str] = []
-            try:
-                result = repo.subprocess_(args, timeout=900)
-                if result.returncode != 0:
-                    tail = (result.stderr or result.stdout or "").strip().splitlines()[-1:]
-                    errors = tail if tail else [f"exit {result.returncode}"]
-            except Exception as error:
-                errors.append(str(error)[:160])
-            GLib.idle_add(self._finish_root, errors, toast_success, reload_fn)
+            outcome = repo.run_privileged([args], timeout=900)
+            GLib.idle_add(self._finish_root, outcome, toast_success)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_root(self, errors: list[str], toast_success: str, reload_fn: str) -> bool:
-        if errors:
-            self._toast(_("A operação falhou: {0}").format(errors[0][:130]))
+    def _finish_root(self, outcome: repo.CommandResult, toast_success: str) -> bool:
+        if outcome.errors or outcome.auth_cancelled or outcome.auth_failed:
+            self._report_outcome(outcome, "")
         else:
             self._toast(toast_success)
-        if reload_fn in ("repos", "data"):
-            self._load_initial()
+        self._load_initial()
         return False
 
     def _toast(self, message: str) -> None:
@@ -3249,6 +3590,9 @@ class FedoraStore(Adw.Application):
 
 
 def main() -> None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        print(_("A Fedora Store não deve ser executada como administrador."), file=sys.stderr)
+        raise SystemExit(1)
     background = "--background" in sys.argv
     args = [arg for arg in sys.argv if arg != "--background"]
     app = FedoraStore(background=background)
