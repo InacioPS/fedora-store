@@ -122,6 +122,8 @@ def transaction_plan(operation: str, names: list[str]) -> str:
             lines = (stderr or text).splitlines()
             raise RuntimeError(lines[-1][:160] if lines else f"dnf retornou {process.returncode}")
         return ""
+    if _is_noop_text(text):
+        return ""
     # DNF prints the size/accounting sentences on stderr; keep the useful
     # ones (repository chatter and --assumeno noise are dropped).
     notes = [
@@ -164,6 +166,14 @@ def _is_noop_marker(line: str) -> bool:
     return text in ("nada para fazer", "nada a fazer", "nothing to do", "dependencies resolved")
 
 
+def _is_noop_text(text: str) -> bool:
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped and _is_noop_marker(stripped):
+            return True
+    return False
+
+
 def _trim_plan_noise(text: str) -> str:
     """Drop repository/lock chatter before DNF's package table, and the
     ``--assumeno`` cancellation line after it."""
@@ -184,8 +194,11 @@ def _trim_plan_noise(text: str) -> str:
 
 _PLAN_UNITS = {
     "b": 1,
+    "k": 1000,
     "kb": 1000,
+    "m": 1000 ** 2,
     "mb": 1000 ** 2,
+    "g": 1000 ** 3,
     "gb": 1000 ** 3,
     "kib": 1024,
     "mib": 1024 ** 2,

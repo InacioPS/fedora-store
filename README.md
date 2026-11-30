@@ -42,6 +42,11 @@ python -m unittest discover -s tests
 
 Os testes simulam leituras do DNF e operações privilegiais para verificar se o estado exibido (instalado, removido, atualizado ou cancelado) acompanha a operação sem reiniciar o aplicativo.
 
+## Suporte e smoke
+
+- [Suporte e troubleshooting](docs/SUPPORT.md): matriz de suporte, erros comuns e comportamento esperado.
+- [Roteiro de smoke manual](docs/SMOKE_TEST.md): validação rápida (< 15 min) de catálogo, DNF, atualizações, COPR, Flatpak e RPM local.
+
 ## Qualidade e CI
 
 O workflow `.github/workflows/ci.yml` roda em pushes para `main`, `developer` e `master`, em pull requests e manualmente. Em um container Fedora, ele executa:
@@ -64,4 +69,14 @@ nix develop
 ./packaging/build-rpm.sh
 ```
 
-O artefato aparece em `.rpmbuild/RPMS/noarch/fedora-store-0.1.2-1.noarch.rpm`. O script cria um arquivo fonte limpo, força os caminhos Fedora (`/usr`) mesmo quando o `rpmbuild` vem do Nix e valida o arquivo `.desktop`.
+O artefato aparece em `.rpmbuild/RPMS/noarch/fedora-store-0.1.3-1.noarch.rpm`. O script cria um arquivo fonte limpo, força os caminhos Fedora (`/usr`) mesmo quando o `rpmbuild` vem do Nix e valida o arquivo `.desktop`.
+
+## Bump de versão
+
+Para manter `pyproject.toml`, `fedora_store/app.py`, `README.md` e `packaging/fedora-store.spec` sincronizados:
+
+```sh
+./packaging/bump-version.sh 0.1.4 "Resumo da mudança"
+```
+
+O script valida divergências, atualiza os arquivos, adiciona entrada no changelog do spec e falha se a versão antiga ainda aparecer fora do histórico.
