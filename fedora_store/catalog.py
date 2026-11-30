@@ -1,7 +1,9 @@
 """UI model for packages shown by the store, filled from real DNF data."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
+
+ORIGIN_LABELS = {"Fedora": "DNF", "Terra": "Terra", "COPR": "COPR", "Flatpak": "Flatpak"}
 
 
 @dataclass
@@ -18,6 +20,7 @@ class Package:
     arch: str = ""
     flatpak_id: str = ""
     icon_url: str = ""
+    available_sources: list[str] = field(default_factory=list)
 
     @property
     def installed(self) -> bool:
@@ -29,4 +32,4 @@ class Package:
 
     @property
     def origin(self) -> str:
-        return {"Fedora": "DNF", "Terra": "Terra", "COPR": "COPR", "Flatpak": "Flatpak"}.get(self.source, "DNF")
+        return ORIGIN_LABELS.get(self.source, self.source or "DNF")

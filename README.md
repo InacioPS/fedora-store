@@ -28,11 +28,19 @@ nix develop
 python -m fedora_store
 ```
 
-A interface usa GTK4, libadwaita, ícones do tema instalado e o esquema de cores do sistema. O ícone de aplicativos no canto superior esquerdo permite escolher e salvar o estilo de navegação **Topnav** ou **Sidebar lateral**. Em **Configurações**, o usuário escolhe fontes de terceiros; uma definição Terra já existente é apenas habilitada, sem sobrescrever o arquivo do repositório. Ao abrir e antes de aplicar atualizações, verifica os metadados com `dnf --refresh` em segundo plano; se a verificação falhar, mostra os dados cacheados do DNF. Ativar fontes de terceiros ou instalar/remover aplicativos solicita autorização do sistema por Polkit.
+A interface usa GTK4, libadwaita, ícones do tema instalado e o esquema de cores do sistema. O ícone de aplicativos no canto superior esquerdo permite escolher e salvar o estilo de navegação **Topnav** ou **Sidebar lateral**. Em **Configurações**, o usuário escolhe fontes de terceiros; uma definição Terra já existente é apenas habilitada, sem sobrescrever o arquivo do repositório. Ao abrir e antes de aplicar atualizações, verifica os metadados com `dnf --refresh` em segundo plano; se a verificação falhar, mostra os dados cacheados do DNF. O aplicativo se recusa a iniciar como administrador (`root`). Antes de cada alteração, um diálogo de revisão mostra as operações e as origens dos pacotes; nas operações via DNF ele também apresenta o plano proposto (`--assumeno`). Pacotes Flatpak e o RPM local são itens únicos e usam sua própria confirmação, sem prévia de transação DNF. A execução real solicita autorização do sistema por Polkit.
 
 Em **Configurações → Execução em segundo plano**, **Manter na bandeja** mantém o processo ativo ao fechar a janela e expõe o ícone do aplicativo na bandeja compatível com StatusNotifierItem. **Iniciar ao entrar na sessão** cria `~/.config/autostart/fedora-store.desktop`, inicia oculto na bandeja e envia uma notificação quando houver atualizações. Desativar a bandeja também desativa a inicialização em segundo plano.
 
-Em **RPM local**, arraste ou escolha um arquivo `.rpm` para revisar nome, versão, arquitetura, tamanho e resumo antes da instalação. A instalação usa `pkexec dnf install -y /caminho/absoluto/do-pacote.rpm`; o DNF resolve dependências e o Polkit solicita autorização.
+Em **RPM local**, arraste ou escolha um arquivo `.rpm` para revisar nome, versão, arquitetura, tamanho e resumo antes da instalação. O diálogo de revisão destaca que o arquivo é uma fonte local e que o DNF pode propor inclusões ou remoções adicionais. A instalação usa `pkexec dnf install -y /caminho/absoluto/do-pacote.rpm`; o DNF resolve dependências e o Polkit solicita autorização.
+
+## Testes
+
+```sh
+python -m unittest discover -s tests
+```
+
+Os testes simulam leituras do DNF e operações privilegiais para verificar se o estado exibido (instalado, removido, atualizado ou cancelado) acompanha a operação sem reiniciar o aplicativo.
 
 ## Construir RPM
 
@@ -43,4 +51,4 @@ nix develop
 ./packaging/build-rpm.sh
 ```
 
-O artefato aparece em `.rpmbuild/RPMS/noarch/fedora-store-0.1.1-1.noarch.rpm`. O script cria um arquivo fonte limpo, força os caminhos Fedora (`/usr`) mesmo quando o `rpmbuild` vem do Nix e valida o arquivo `.desktop`.
+O artefato aparece em `.rpmbuild/RPMS/noarch/fedora-store-0.1.2-1.noarch.rpm`. O script cria um arquivo fonte limpo, força os caminhos Fedora (`/usr`) mesmo quando o `rpmbuild` vem do Nix e valida o arquivo `.desktop`.
