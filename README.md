@@ -42,6 +42,19 @@ python -m unittest discover -s tests
 
 Os testes simulam leituras do DNF e operações privilegiais para verificar se o estado exibido (instalado, removido, atualizado ou cancelado) acompanha a operação sem reiniciar o aplicativo.
 
+## Qualidade e CI
+
+O workflow `.github/workflows/ci.yml` roda em pushes para `main`, `developer` e `master`, em pull requests e manualmente. Em um container Fedora, ele executa:
+
+```sh
+ruff check .
+python3 -m compileall -q fedora_store tests
+desktop-file-validate packaging/io.github.fedorastore.FedoraStore.desktop
+xvfb-run -a python3 -m unittest discover -s tests -v
+```
+
+O `xvfb-run` fornece um display virtual para os testes GTK4/libadwaita.
+
 ## Construir RPM
 
 O primeiro pacote pode ser construído dentro do shell Nix:

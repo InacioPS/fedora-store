@@ -11,14 +11,14 @@ operations run through polkit (pkexec).
 from __future__ import annotations
 
 import gettext
-from dataclasses import dataclass
-from datetime import datetime
 import json
 import os
 import shlex
 import sys
 import tempfile
 import threading
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import gi
