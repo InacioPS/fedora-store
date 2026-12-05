@@ -69,14 +69,14 @@ nix develop
 ./packaging/build-rpm.sh
 ```
 
-O artefato aparece em `.rpmbuild/RPMS/noarch/fedora-store-0.1.3-1.noarch.rpm`. O script cria um arquivo fonte limpo, força os caminhos Fedora (`/usr`) mesmo quando o `rpmbuild` vem do Nix e valida o arquivo `.desktop`.
+O artefato aparece em `.rpmbuild/RPMS/noarch/fedora-store-0.1.4-1.noarch.rpm`. O script cria um arquivo fonte limpo, força os caminhos Fedora (`/usr`) mesmo quando o `rpmbuild` vem do Nix e valida o arquivo `.desktop`.
 
 ## Bump de versão
 
 Para manter `pyproject.toml`, `fedora_store/app.py`, `README.md` e `packaging/fedora-store.spec` sincronizados:
 
 ```sh
-./packaging/bump-version.sh 0.1.4 "Resumo da mudança"
+./packaging/bump-version.sh 0.1.5 "Resumo da mudança"
 ```
 
 O script valida divergências, atualiza os arquivos, adiciona entrada no changelog do spec e falha se a versão antiga ainda aparecer fora do histórico.

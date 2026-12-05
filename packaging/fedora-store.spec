@@ -1,5 +1,5 @@
 Name:           fedora-store
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        Loja de aplicativos para Fedora
 
@@ -51,6 +51,8 @@ desktop-file-validate packaging/io.github.fedorastore.FedoraStore.desktop
 %{_datadir}/icons/hicolor/128x128/apps/io.github.fedorastore.FedoraStore.png
 
 %changelog
+* Sat Dec 05 2026 Fedora Store contributors <maintainers@fedorastore.invalid> - 0.1.4-1
+- Corrige atualização da busca ao ativar/desativar fontes (Terra/Flatpak/COPR)
 * Mon Nov 30 2026 Fedora Store contributors <maintainers@fedorastore.invalid> - 0.1.3-1
 - CI, testes de repo e documentação de suporte
 * Sat Nov 07 2026 Fedora Store contributors <maintainers@fedorastore.invalid> - 0.1.1-1

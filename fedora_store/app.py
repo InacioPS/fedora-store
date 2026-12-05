@@ -37,7 +37,7 @@ from fedora_store import repo  # noqa: E402
 from fedora_store.catalog import ORIGIN_LABELS, Package  # noqa: E402
 
 APP_ID = "io.github.fedorastore.FedoraStore"
-APP_VERSION = "0.1.3"
+APP_VERSION = "0.1.4"
 _ = gettext.gettext
 
 
