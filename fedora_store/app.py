@@ -148,6 +148,23 @@ TILING_WM_MARKERS = (
     "DWAYBAR",
 )
 
+DESKTOP_ENVIRONMENT_MARKERS = (
+    "gnome",
+    "plasma",
+    "kde",
+    "xfce",
+    "lxqt",
+    "lxde",
+    "mate",
+    "cinnamon",
+    "budgie",
+    "pantheon",
+    "deepin",
+    "cosmic",
+    "unity",
+    "enlightenment",
+)
+
 
 def detail_target(name: str) -> str:
     return "win.open-detail::'" + name.replace("'", "''") + "'"
@@ -159,6 +176,16 @@ def uses_tiling_wm() -> bool:
             return True
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").casefold()
     return any(name in desktop for name in ("niri", "sway", "hyprland", "i3", "dwl", "river", "wayfire"))
+
+
+def uses_desktop_environment() -> bool:
+    if uses_tiling_wm():
+        return False
+    session = " ".join(
+        os.environ.get(key, "")
+        for key in ("XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "XDG_SESSION_DESKTOP")
+    ).casefold()
+    return any(name in session for name in DESKTOP_ENVIRONMENT_MARKERS)
 
 
 class FedoraStore(Adw.Application):
@@ -188,7 +215,7 @@ class FedoraStore(Adw.Application):
         self.query_sources = ""
         self.copr_query = ""
         self.selected: set[str] = set()
-        self.window: Adw.ApplicationWindow | None = None
+        self.window: Gtk.ApplicationWindow | None = None
         self.toast_overlay: Adw.ToastOverlay | None = None
         self.main_box: Gtk.Box | None = None
         self.sidebar_rows: dict[str, Gtk.ToggleButton] = {}
@@ -497,12 +524,12 @@ class FedoraStore(Adw.Application):
             self._load_initial()
             self._check_latest_release()
             return
-        self.window = Adw.ApplicationWindow(application=self, title=_("Aplicativos"))
+        self.window = Gtk.ApplicationWindow(application=self, title=_("Aplicativos"))
         self.window.connect("close-request", self._close_requested)
         self.window.set_default_size(1440, 900)
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.DEFAULT)
         self.toast_overlay = Adw.ToastOverlay()
-        self.window.set_content(self.toast_overlay)
+        self.window.set_child(self.toast_overlay)
 
         provider = Gtk.CssProvider()
         provider.load_from_data(STYLE)
@@ -768,7 +795,8 @@ class FedoraStore(Adw.Application):
         self.flatpak_search_rows = None
         self.flatpak_search_failed = False
         self.flatpak_search_loading = True
-        self.render_page()
+        if self.page == "explore":
+            self.render_page()
 
         def worker() -> None:
             failed = False
@@ -787,7 +815,7 @@ class FedoraStore(Adw.Application):
         self.flatpak_search_rows = rows
         self.flatpak_search_failed = failed
         self.flatpak_search_loading = False
-        if self.page == "explore" and self.filter_source == "Flatpak":
+        if self.page == "explore" and self.filter_source in ("Flatpak", "Todos"):
             self.render_page()
         return False
 
@@ -810,11 +838,23 @@ class FedoraStore(Adw.Application):
         installed_row = self.packages_installed.get(name)
         upgrade_row = next((u for u in self.packages_upgrades if u["name"] == name), None)
         featured_row = next((f for f in self.packages_featured if f["name"] == name), None)
+        explicit_repo = str(overrides.get("repo_id") or "")
+        if explicit_repo:
+            # Search knows the exact origin; do not let a same-named featured
+            # row from another repo (e.g. Fedora vs COPR) override the chip.
+            featured_row = next(
+                (f for f in self.packages_featured
+                 if f["name"] == name and f.get("repository") == explicit_repo),
+                None,
+            )
         found = installed_row or upgrade_row or featured_row
         if not found and not overrides:
             return None
-        repo_id = (found or {}).get("repository", "")
-        source = repo.repo_label(repo_id) if repo_id else overrides.get("source", "Fedora")
+        repo_id = explicit_repo or (found or {}).get("repository", "")
+        if repo_id:
+            source = repo.repo_label(repo_id)
+        else:
+            source = overrides.get("source") or "Fedora"
         package = Package(
             name=name,
             summary=overrides.get("summary", self.summary_cache.get(name, "")),
@@ -822,8 +862,8 @@ class FedoraStore(Adw.Application):
             icon=self._icon_for(name),
             source=source,
             repo_id=repo_id,
-            version=overrides.get("version", (found or {}).get("evr", "")),
-            arch=(found or {}).get("arch", overrides.get("arch", "")),
+            version=overrides.get("version") or (found or {}).get("evr", ""),
+            arch=overrides.get("arch") or (found or {}).get("arch", ""),
         )
         if installed_row:
             package.installed_version = installed_row.get("evr")
@@ -832,8 +872,10 @@ class FedoraStore(Adw.Application):
             package.repo_id = upgrade_row.get("repository", repo_id)
         return package
 
-    def _pkg(self, name: str, summary: str = "") -> Package | None:
-        package = self._build_pkg(name, summary=summary)
+    def _pkg(self, name: str, summary: str = "", **overrides) -> Package | None:
+        if summary:
+            overrides.setdefault("summary", summary)
+        package = self._build_pkg(name, **overrides)
         if not package:
             package = Package(name=name, summary=summary, icon=self._icon_for(name))
         return package
@@ -850,15 +892,10 @@ class FedoraStore(Adw.Application):
             host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             host.set_hexpand(True)
             host.set_vexpand(True)
-            header = Gtk.Box()
-            header.set_margin_top(8)
-            header.set_margin_start(16)
-            header.set_margin_end(16)
-            spacer = Gtk.Box()
-            spacer.set_hexpand(True)
-            header.append(spacer)
-            header.append(self._close_button())
-            host.append(header)
+            header = Adw.HeaderBar()
+            self._apply_window_controls(header)
+            if self.window:
+                self.window.set_titlebar(header)
             content.append(host)
         else:
             self._build_topnav(root)
@@ -884,12 +921,18 @@ class FedoraStore(Adw.Application):
         button.set_tooltip_text(_("Escolher estilo de navegação"))
         return button
 
-    def _close_button(self) -> Gtk.Button:
-        close = Gtk.Button(icon_name="window-close-symbolic")
-        close.add_css_class("flat")
-        close.set_tooltip_text(_("Fechar aplicativo"))
-        close.connect("clicked", self._close_window)
-        return close
+    def _apply_window_controls(self, header: Adw.HeaderBar) -> None:
+        if uses_desktop_environment():
+            header.set_show_start_title_buttons(False)
+            header.set_show_end_title_buttons(True)
+        else:
+            header.set_show_start_title_buttons(False)
+            header.set_show_end_title_buttons(False)
+            close = Gtk.Button(icon_name="window-close-symbolic")
+            close.add_css_class("flat")
+            close.set_tooltip_text(_("Fechar aplicativo"))
+            close.connect("clicked", self._close_window)
+            header.pack_end(close)
 
     def _settings_button(self) -> Gtk.Button:
         settings = Gtk.Button(icon_name="emblem-system-symbolic")
@@ -907,7 +950,6 @@ class FedoraStore(Adw.Application):
         root.append(footer)
 
     def _build_sidebar(self, root: Gtk.Box) -> None:
-        self._topbar_tools = Gtk.Box(spacing=6)
         rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         rail.add_css_class("fs-sidebar")
         rail.set_size_request(72, -1)
@@ -946,23 +988,19 @@ class FedoraStore(Adw.Application):
         self._select_sidebar_row()
 
     def _build_topnav(self, root: Gtk.Box) -> None:
-        topbar = Gtk.CenterBox()
+        topbar = Adw.HeaderBar()
         topbar.add_css_class("fs-topbar")
-        topbar.set_margin_top(10)
-        topbar.set_margin_bottom(8)
-        topbar.set_margin_start(16)
-        topbar.set_margin_end(16)
-        root.append(topbar)
+        if self.window:
+            self.window.set_titlebar(topbar)
 
         brand = Gtk.Box(spacing=10)
-        brand.set_margin_start(6)
         brand.set_tooltip_text(_("Aplicativos"))
         brand.append(self._logo_button())
-        topbar.set_start_widget(brand)
+        topbar.pack_start(brand)
 
         nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self._topnav = nav
-        topbar.set_center_widget(nav)
+        topbar.set_title_widget(nav)
         self._topnav_labels.clear()
         first: Gtk.ToggleButton | None = None
         for key, label, ic in SIDEBAR_ITEMS:
@@ -995,9 +1033,7 @@ class FedoraStore(Adw.Application):
             nav.append(btn)
             self.sidebar_rows[key] = btn
 
-        self._topbar_tools = Gtk.Box(spacing=6)
-        self._topbar_tools.set_halign(Gtk.Align.END)
-        topbar.set_end_widget(self._topbar_tools)
+        self._apply_window_controls(topbar)
         self._refresh_topbar_search()
         self._select_sidebar_row()
 
@@ -1014,8 +1050,6 @@ class FedoraStore(Adw.Application):
                 badge.set_visible(not compact and self._updates_count() > 0)
         if self._topnav:
             self._topnav.set_spacing(3 if compact else 6)
-        if self._topbar_tools:
-            self._topbar_tools.set_spacing(3 if compact else 6)
         if self._topbar_search:
             self._topbar_search.set_width_chars(16 if very_compact else 22 if compact else 30)
         return False
@@ -1025,7 +1059,6 @@ class FedoraStore(Adw.Application):
             search_parent = self._topbar_search.get_parent()
             if search_parent:
                 search_parent.remove(self._topbar_search)
-        self._clear(self._topbar_tools)
         self._search_entries.clear()
         self._topbar_search = None
         search_config = {
@@ -1042,14 +1075,13 @@ class FedoraStore(Adw.Application):
             search.set_width_chars(24)
             self._topbar_search = search
 
-        self._topbar_tools.append(self._close_button())
         self._update_responsive_topbar()
 
     def _close_window(self, *_args: object) -> None:
         if self.window:
             self.window.close()
 
-    def _close_requested(self, _window: Adw.ApplicationWindow) -> bool:
+    def _close_requested(self, _window: Gtk.ApplicationWindow) -> bool:
         if not self.third_party_sources["tray"]:
             return False
         self._set_tray(True)
@@ -1076,66 +1108,109 @@ class FedoraStore(Adw.Application):
     def _source_switch_state(self, switch: Gtk.Switch, state: bool, key: str) -> bool:
         if state == self.third_party_sources[key]:
             return True
-        if not state or key == "copr":
+        if key == "copr":
             self._set_source_preference(key, state)
             switch.set_active(state)
             return True
         switch.set_sensitive(False)
+        commands: list[list[str]] = []
         if key == "flatpak":
-            args = [
-                "pkexec", "flatpak", "remote-add", "--if-not-exists", "--system",
-                "flathub", repo.FLATHUB_REPO_URL,
-            ]
-        else:
-            if repo.terra_configured():
-                args = [
-                    "pkexec", "dnf", "config-manager", "setopt",
-                    "terra.enabled=1", "terra-source.enabled=1",
-                ]
+            if state:
+                commands = [[
+                    "pkexec", "flatpak", "remote-add", "--if-not-exists", "--system",
+                    "flathub", repo.FLATHUB_REPO_URL,
+                ]]
             else:
-                args = [
-                    "pkexec", "dnf", "config-manager", "addrepo",
-                    "--from-repofile=https://github.com/terrapkg/subatomic-repos/raw/main/terra.repo",
-                ]
-        self._toast(_("Aguarde a autorização do sistema para ativar a fonte."))
+                commands = [[
+                    "pkexec", "flatpak", "remote-modify", "--system",
+                    "--disable", "flathub",
+                ]]
+        else:
+            if state:
+                if repo.terra_configured():
+                    enable = [
+                        "pkexec", "dnf", "config-manager", "setopt",
+                        "terra.enabled=1", "terra-source.enabled=1",
+                    ]
+                else:
+                    enable = [
+                        "pkexec", "dnf", "config-manager", "addrepo",
+                        "--from-repofile=https://github.com/terrapkg/subatomic-repos/raw/main/terra.repo",
+                    ]
+                commands = [enable, repo.makecache_command()]
+            else:
+                commands = [[
+                    "pkexec", "dnf", "config-manager", "setopt",
+                    "terra.enabled=0", "terra-source.enabled=0",
+                ]]
+        action = _("ativar") if state else _("desativar")
+        self._toast(_("Aguarde a autorização do sistema para {0} a fonte.").format(action))
 
         def worker() -> None:
-            outcome = repo.run_privileged([args], timeout=900)
+            outcome = repo.run_privileged(commands, timeout=900)
             error = "; ".join(outcome.errors) if outcome.errors else ""
             if not error and outcome.auth_cancelled:
                 error = _("Autenticação cancelada")
             elif not error and outcome.auth_failed:
                 error = _("Falha de autenticação")
-            GLib.idle_add(self._finish_source_enable, key, switch, error)
+            warning = ""
+            if state and error and key == "terra":
+                lower = error.lower()
+                if "already exists" in lower or "já existe" in lower:
+                    fallback = repo.run_privileged([
+                        [
+                            "pkexec", "dnf", "config-manager", "setopt",
+                            "terra.enabled=1", "terra-source.enabled=1",
+                        ],
+                        repo.makecache_command(),
+                    ], timeout=900)
+                    fb_err = "; ".join(fallback.errors) if fallback.errors else ""
+                    if not fb_err and not fallback.auth_cancelled and not fallback.auth_failed:
+                        error = ""
+                    elif repo.terra_configured():
+                        warning = fb_err or error
+                        error = ""
+                elif repo.terra_configured():
+                    warning = error
+                    error = ""
+            GLib.idle_add(self._finish_source_toggle, key, switch, state, error, warning)
 
         threading.Thread(target=worker, daemon=True).start()
         return True
 
-    def _finish_source_enable(self, key: str, switch: Gtk.Switch, error: str) -> bool:
+    def _finish_source_toggle(self, key: str, switch: Gtk.Switch, state: bool, error: str, warning: str = "") -> bool:
         switch.set_sensitive(True)
         if error:
-            self._toast(_("Não foi possível ativar a fonte: {0}").format(error or _("erro desconhecido")))
+            action = _("ativar") if state else _("desativar")
+            self._toast(_("Não foi possível {0} a fonte: {1}").format(action, error or _("erro desconhecido")))
+            switch.set_active(self.third_party_sources.get(key, False))
             return False
-        self._set_source_preference(key, True)
-        switch.set_active(True)
+        self._set_source_preference(key, state)
+        switch.set_active(state)
+        if warning:
+            self._toast(_("Fonte ativada, mas houve um aviso: {0}").format(warning))
         return False
 
     def _set_source_preference(self, key: str, enabled: bool) -> None:
         self.third_party_sources[key] = enabled
         self._save_source_preferences()
+        self._invalidate_search_cache(flatpak=key == "flatpak")
         if key == "copr" and (button := self.sidebar_rows.get("copr")):
             button.set_visible(enabled)
             if not enabled and self.page == "copr":
                 self.navigate("explore")
+                self._restart_active_search()
                 return
         if key == "flatpak" and enabled:
             self._load_flatpak_catalog()
         if key == "terra" and enabled:
             self._reload_data()
+            self._restart_active_search()
             return
         source = {"terra": "Terra", "copr": "COPR", "flatpak": "Flatpak"}[key]
         if not enabled and self.filter_source == source:
             self.filter_source = "Todos"
+        self._restart_active_search()
         self.render_page()
 
     def _select_sidebar_row(self) -> None:
@@ -1322,9 +1397,7 @@ class FedoraStore(Adw.Application):
             return
         if not text:
             self.query = ""
-            self.search_results = None
-            self._active_search = ""
-            self.search_token += 1
+            self._invalidate_search_cache(flatpak=True)
             self.render_page()
             return
         if text.casefold() == self._active_search and self.search_results is not None:
@@ -1337,9 +1410,7 @@ class FedoraStore(Adw.Application):
             return
         setattr(self, attr, "")
         if attr == "query":
-            self.search_results = None
-            self._active_search = ""
-            self.search_token += 1
+            self._invalidate_search_cache(flatpak=True)
         if attr == "copr_query":
             self.copr_projects_token += 1
             self.copr_projects_pending = False
@@ -1392,35 +1463,99 @@ class FedoraStore(Adw.Application):
 
     # ---------- Search ----------
 
+    def _invalidate_search_cache(self, flatpak: bool = False) -> None:
+        """Drop cached search results so the next query re-runs."""
+        self._active_search = ""
+        self.search_results = None
+        self.search_token += 1
+        self.search_pending = False
+        self.search_failed = False
+        if flatpak:
+            self.flatpak_search_token += 1
+            self.flatpak_search_loading = False
+            self.flatpak_search_rows = None
+            self.flatpak_search_query = ""
+            self.flatpak_search_failed = False
+
+    def _restart_active_search(self) -> None:
+        if self.query:
+            self._begin_search(self.query)
+
+    def _flatpak_package(self, row: dict) -> Package:
+        installed = self.flatpak_installed.get(row.get("flatpak_id", ""), {})
+        return Package(
+            name=row.get("name", ""),
+            summary=row.get("summary", ""),
+            description=row.get("description", ""),
+            icon="application-x-executable-symbolic",
+            source="Flatpak",
+            repo_id="flathub",
+            version=row.get("version", ""),
+            installed_version=installed.get("version") or None,
+            flatpak_id=row.get("flatpak_id", ""),
+            icon_url=row.get("icon", ""),
+        )
+
     def _begin_search(self, query: str) -> None:
-        if self.page == "explore" and self.filter_source == "Flatpak":
+        if self.filter_source == "Flatpak":
             self._begin_flatpak_search(query)
             return
-        self._active_search = query.casefold()
-        self.search_token += 1
-        token = self.search_token
-        stale = self._search_handle.get("process")
-        if stale is not None and stale.poll() is None:
-            try:
-                stale.kill()
-            except Exception:
-                pass
-        self.search_pending = True
-        self.search_failed = False
-        self.search_results = None
-        if self.page == "explore":
+        needle = query.casefold()
+        include_flatpak = (
+            self.filter_source == "Todos"
+            and bool(self.third_party_sources.get("flatpak"))
+        )
+        dnf_fresh = (
+            self._active_search == needle
+            and self.search_results is not None
+            and not self.search_pending
+            and not self.search_failed
+        )
+        flatpak_needed = include_flatpak and (
+            self.flatpak_search_query != needle
+            or self.flatpak_search_rows is None
+            or self.flatpak_search_failed
+        )
+        if (
+            flatpak_needed
+            and self.flatpak_search_loading
+            and self.flatpak_search_query == needle
+        ):
+            flatpak_needed = False
+        if dnf_fresh and not flatpak_needed:
+            if self.page == "explore":
+                self.render_page()
+            return
+        if not dnf_fresh:
+            self._active_search = needle
+            self.search_token += 1
+            token = self.search_token
+            stale = self._search_handle.get("process")
+            if stale is not None and stale.poll() is None:
+                try:
+                    stale.kill()
+                except Exception:
+                    pass
+            self.search_pending = True
+            self.search_failed = False
+            self.search_results = None
+            if self.page == "explore":
+                self.render_page()
+
+            def worker():
+                rows = []
+                failed = False
+                try:
+                    rows = repo.search(query, handle=self._search_handle)
+                except Exception:
+                    failed = True
+                GLib.idle_add(self._finish_search, token, needle, rows, failed)
+
+            threading.Thread(target=worker, daemon=True).start()
+        elif self.page == "explore":
             self.render_page()
-
-        def worker():
-            rows = []
-            failed = False
-            try:
-                rows = repo.search(query, handle=self._search_handle)
-            except Exception:
-                failed = True
-            GLib.idle_add(self._finish_search, token, query.casefold(), rows, failed)
-
-        threading.Thread(target=worker, daemon=True).start()
+        if flatpak_needed:
+            self._begin_flatpak_search(query)
 
 
     def _begin_copr_projects(self, query: str) -> None:
@@ -1591,69 +1726,140 @@ class FedoraStore(Adw.Application):
                     icon="system-search-symbolic",
                 ))
             return
-        packages = []
-        for row in rows:
-            installed = self.flatpak_installed.get(row["flatpak_id"], {})
-            package = Package(
-                name=row["name"],
-                summary=row["summary"],
-                description=row["description"],
-                icon="application-x-executable-symbolic",
-                source="Flatpak",
-                repo_id="flathub",
-                version=row["version"],
-                installed_version=installed.get("version") or None,
-                flatpak_id=row["flatpak_id"],
-                icon_url=row["icon"],
-            )
-            packages.append(package)
+        packages = [self._flatpak_package(row) for row in rows]
         body.append(self._package_view(packages))
 
     def _explore_search(self, body: Gtk.Box) -> None:
-        if self.search_pending and self.search_results is None:
-            body.append(self._state_card(_("Buscando"), _("Consultando o DNF por “{0}”…").format(self.query), spinner=True))
+        include_flatpak = (
+            self.filter_source == "Todos"
+            and bool(self.third_party_sources.get("flatpak"))
+        )
+        query_key = self.query.casefold()
+        dnf_pending = self.search_pending and self.search_results is None
+        flatpak_pending = False
+        flatpak_rows: list[dict] = []
+        if include_flatpak:
+            if self.flatpak_search_query != query_key:
+                flatpak_pending = True
+            elif self.flatpak_search_loading:
+                flatpak_pending = True
+            elif self.flatpak_search_failed:
+                flatpak_pending = False
+                flatpak_rows = []
+            else:
+                flatpak_rows = self.flatpak_search_rows or []
+                flatpak_pending = False
+
+        pending = dnf_pending or flatpak_pending
+        if pending and self.search_results is None and not flatpak_rows:
+            if include_flatpak:
+                message = _("Consultando repositórios e o Flathub por “{0}”…").format(self.query)
+            else:
+                message = _("Consultando o DNF por “{0}”…").format(self.query)
+            body.append(self._state_card(_("Buscando"), message, spinner=True))
             return
-        if self.search_failed:
-            body.append(self._state_card(
-                _("Falha na consulta ao DNF"),
-                _("Não foi possível consultar os repositórios. Verifique o cache do DNF e tente novamente."),
-                icon="dialog-error-symbolic",
-                action_label=_("Tentar novamente"),
-                callback=lambda *_: self._begin_search(self.query),
-            ))
+
+        cards: list[Package] = []
+        if self.search_results is not None:
+            for row in self.search_results:
+                summary = row.get("summary", "")
+                package = self._pkg(
+                    row["name"],
+                    summary=summary,
+                    source=repo.repo_label(row.get("repository", "")) if row.get("repository") else None,
+                    repo_id=row.get("repository", ""),
+                    version=row.get("evr", ""),
+                    arch=row.get("arch", ""),
+                )
+                if package is None:
+                    continue
+                if self.filter_source == "Instalados" and not package.installed:
+                    continue
+                if self.filter_source not in ("Todos", "Instalados") and package.source != self.filter_source:
+                    continue
+                if self.filter_source == "Todos":
+                    pref_key = (package.source or "").casefold()
+                    if pref_key in getattr(self, "third_party_sources", {}) and not getattr(self, "third_party_sources", {}).get(pref_key, True):
+                        continue
+                cards.append(package)
+        if include_flatpak:
+            for row in flatpak_rows:
+                cards.append(self._flatpak_package(row))
+            cards.sort(key=lambda package: (package.name.casefold(), (package.source or "").casefold()))
+
+        if not cards:
+            if pending:
+                if include_flatpak:
+                    message = _("Consultando repositórios e o Flathub por “{0}”…").format(self.query)
+                else:
+                    message = _("Consultando o DNF por “{0}”…").format(self.query)
+                body.append(self._state_card(_("Buscando"), message, spinner=True))
+                return
+            if self.search_failed:
+                body.append(self._state_card(
+                    _("Falha na consulta ao DNF"),
+                    _("Não foi possível consultar os repositórios. Verifique o cache do DNF e tente novamente."),
+                    icon="dialog-error-symbolic",
+                    action_label=_("Tentar novamente"),
+                    callback=lambda *_: self._begin_search(self.query),
+                ))
+                return
+            if include_flatpak and (self.flatpak_search_failed or self.flatpak_failed):
+                body.append(self._state_card(
+                    _("Falha ao consultar o Flathub"),
+                    _("Não foi possível consultar o catálogo público. Verifique a conexão e tente novamente."),
+                    icon="network-error-symbolic",
+                    action_label=_("Tentar novamente"),
+                    callback=lambda *_: self._begin_search(self.query),
+                ))
+                return
+            if include_flatpak:
+                body.append(self._state_card(
+                    _("Nenhum resultado"),
+                    _("Nada nos repositórios habilitados nem no Flathub corresponde a “{0}”.").format(self.query),
+                    icon="system-search-symbolic",
+                ))
+            else:
+                body.append(self._state_card(
+                    _("Nenhum resultado no DNF"),
+                    _("Nada nos repositórios habilitados corresponde a “{0}”.").format(self.query),
+                    icon="system-search-symbolic",
+                ))
             return
-        rows = self.search_results or []
-        cards = []
-        for row in rows:
-            summary = row.get("summary", "")
-            package = self._pkg(row["name"], summary=summary)
-            if package is None:
-                continue
-            if self.filter_source == "Instalados" and not package.installed:
-                continue
-            if self.filter_source not in ("Todos", "Instalados") and package.source != self.filter_source:
-                continue
-            cards.append(package)
-        if self.search_pending:
-            body.append(self._state_card(_("Buscando"), _("Consultando o DNF por “{0}”…").format(self.query), spinner=True))
-        if not self.search_pending and not cards:
-            body.append(self._state_card(
-                _("Nenhum resultado no DNF"),
-                _("Nada nos repositórios habilitados corresponde a “{0}”.").format(self.query),
-                icon="system-search-symbolic",
+
+        warnings: list[tuple[str, str]] = []
+        if self.search_failed and cards:
+            warnings.append((
+                _("DNF indisponível"),
+                _("Não foi possível consultar os repositórios DNF; exibindo resultados disponíveis."),
             ))
-        else:
-            if self.selected:
-                body.append(self._bulk_bar(_("Aplicar selecionados")))
-            total = len(cards)
-            if total > 80:
-                cards = cards[:80]
-            if cards:
-                body.append(self._package_view(cards))
-            if total > 80:
-                note = Gtk.Label(label=_("Mostrando os {0} primeiros de {1} resultados — refine a busca.").format(len(cards), total), xalign=0, wrap=True)
-                note.add_css_class("dim-label")
-                body.append(note)
+        if include_flatpak and (self.flatpak_search_failed or self.flatpak_failed) and cards:
+            warnings.append((
+                _("Flathub indisponível"),
+                _("Não foi possível consultar o Flathub; exibindo resultados disponíveis."),
+            ))
+
+        if pending:
+            if include_flatpak:
+                message = _("Consultando repositórios e o Flathub por “{0}”…").format(self.query)
+            else:
+                message = _("Consultando o DNF por “{0}”…").format(self.query)
+            body.append(self._state_card(_("Buscando"), message, spinner=True))
+        for title, message in warnings:
+            warn = Gtk.Label(label=f"{title}: {message}", xalign=0, wrap=True)
+            warn.add_css_class("dim-label")
+            body.append(warn)
+        if self.selected:
+            body.append(self._bulk_bar(_("Aplicar selecionados")))
+        total = len(cards)
+        if total > 80:
+            cards = self._cap_search_cards(cards, 80)
+        if cards:
+            body.append(self._package_view(cards))
+        if total > len(cards):
+            note = Gtk.Label(label=_("Mostrando os {0} primeiros de {1} resultados — refine a busca.").format(len(cards), total), xalign=0, wrap=True)
+            note.add_css_class("dim-label")
+            body.append(note)
 
     # ---------- COPR via API ----------
 
@@ -1667,6 +1873,48 @@ class FedoraStore(Adw.Application):
                     projects.add(project)
         return projects
 
+
+    @staticmethod
+    def _cap_search_cards(cards: list[Package], limit: int) -> list[Package]:
+        if len(cards) <= limit:
+            return cards
+        by_source: dict[str, list[Package]] = {}
+        for card in cards:
+            by_source.setdefault(card.source or "Fedora", []).append(card)
+        # preserve deterministic per-source order
+        for src in by_source:
+            by_source[src].sort(key=lambda p: (p.name.casefold(), (p.repo_id or "").casefold()))
+        sources = sorted(by_source, key=lambda s: (0 if s == "Fedora" else 1, s.casefold()))
+        picked: list[Package] = []
+        seen: set[tuple[str, str, str]] = set()
+        # first pass: guarantee at least one per source with match
+        for src in sources:
+            if not by_source[src] or len(picked) >= limit:
+                continue
+            card = by_source[src].pop(0)
+            key = (card.name.casefold(), card.source or "", card.repo_id or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(card)
+        # round-robin fill
+        while len(picked) < limit:
+            progressed = False
+            for src in sources:
+                if not by_source[src]:
+                    continue
+                card = by_source[src].pop(0)
+                key = (card.name.casefold(), card.source or "", card.repo_id or "")
+                if key in seen:
+                    continue
+                picked.append(card)
+                seen.add(key)
+                progressed = True
+                if len(picked) >= limit:
+                    break
+            if not progressed:
+                break
+        return picked
 
     def _copr_project_card(self, project: dict, enabled: set[str]) -> Gtk.Widget:
         owner = str(project.get("ownername") or "")
@@ -1929,11 +2177,16 @@ class FedoraStore(Adw.Application):
         rows = []
         for row in self.packages_featured:
             name = row["name"]
+            source = repo.repo_label(row.get("repository", ""))
             if self.filter_source == "Instalados" and name not in self.packages_installed:
                 continue
             if self.filter_source not in ("Todos", "Instalados"):
-                source = "Fedora" if self.filter_source == "DNF" else self.filter_source
-                if repo.repo_label(row.get("repository", "")) != source:
+                wanted = "Fedora" if self.filter_source == "DNF" else self.filter_source
+                if source != wanted:
+                    continue
+            if self.filter_source == "Todos":
+                pref_key = source.casefold()
+                if pref_key in getattr(self, "third_party_sources", {}) and not getattr(self, "third_party_sources", {}).get(pref_key, True):
                     continue
             rows.append(row)
         if self.sort_mode == 0:
@@ -1969,6 +2222,9 @@ class FedoraStore(Adw.Application):
         self.featured_visible = 48
         self.featured_loading_more = False
         self._catalog_scroll_y = 0.0
+        if self.query and self.page == "explore" and not self.detail_package:
+            self._begin_search(self.query)
+            return
         self.render_page()
 
     def _sort_changed(self, dropdown: Gtk.DropDown, _param: object) -> None:
@@ -3135,8 +3391,12 @@ class FedoraStore(Adw.Application):
             "pkexec", "dnf", "config-manager",
             "set-enabled" if enable else "set-disabled", identifier,
         ]
-        self._run_root(args, toast_success=_("Repositório {0}").format(
-            _("habilitado") if enable else _("desabilitado")))
+        commands = [args]
+        if enable:
+            commands.append(repo.makecache_command())
+        self._run_root(commands, toast_success=_("Repositório {0}").format(
+            _("habilitado") if enable else _("desabilitado")),
+            refresh_search=True)
 
     def _confirm_copr_toggle(self, project: str, enable: bool) -> None:
         if not project or "/" not in project:
@@ -3163,8 +3423,12 @@ class FedoraStore(Adw.Application):
 
     def _run_copr_toggle(self, project: str, enable: bool) -> bool:
         args = ["pkexec", "dnf", "copr", "enable" if enable else "disable", "-y", project]
-        self._run_root(args, toast_success=_("Fonte comunitária {0}").format(
-            _("habilitada") if enable else _("desabilitada")))
+        commands = [args]
+        if enable:
+            commands.append(repo.makecache_command())
+        toast = _("Fonte comunitária {0}").format(
+            _("habilitada") if enable else _("desabilitada"))
+        self._run_root(commands, toast_success=toast, refresh_search=True)
         return False
 
     # ---------- Detalhes ----------
@@ -3582,19 +3846,26 @@ class FedoraStore(Adw.Application):
 
         GLib.timeout_add(220, pulse)
 
-    def _run_root(self, args: list[str], toast_success: str) -> None:
+    def _run_root(self, args: list[str] | list[list[str]], toast_success: str,
+                  refresh_search: bool = False) -> None:
+        commands: list[list[str]] = [args] if args and isinstance(args[0], str) else list(args)
+
         def worker():
-            outcome = repo.run_privileged([args], timeout=900)
-            GLib.idle_add(self._finish_root, outcome, toast_success)
+            outcome = repo.run_privileged(commands, timeout=900)
+            GLib.idle_add(self._finish_root, outcome, toast_success, refresh_search)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_root(self, outcome: repo.CommandResult, toast_success: str) -> bool:
+    def _finish_root(self, outcome: repo.CommandResult, toast_success: str,
+                     refresh_search: bool = False) -> bool:
         if outcome.errors or outcome.auth_cancelled or outcome.auth_failed:
             self._report_outcome(outcome, "")
         else:
             self._toast(toast_success)
         self._load_initial()
+        if refresh_search:
+            self._invalidate_search_cache()
+            self._restart_active_search()
         return False
 
     def _toast(self, message: str, action_label: str = "", action_name: str = "") -> None:

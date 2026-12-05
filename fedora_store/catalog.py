@@ -3,7 +3,12 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
-ORIGIN_LABELS = {"Fedora": "DNF", "Terra": "Terra", "COPR": "COPR", "Flatpak": "Flatpak"}
+ORIGIN_LABELS = {
+    "Fedora": "DNF",
+    "Terra": "Terra",
+    "COPR": "COPR",
+    "Flatpak": "Flatpak",
+}
 
 
 @dataclass

@@ -142,6 +142,90 @@ Operation aborted.
         self.assertEqual(result.succeeded, 0)
         self.assertEqual(result.errors, ["pkexec ausente"])
 
+    def test_search_enriches_results_with_repository(self):
+        """dnf search omits repository; list --json must attach it for source chips."""
+        search_out = (
+            "Campos correspondentes: name (exata)\n"
+            " equibop.x86_64\tCustom Discord client\n"
+            " equibop.aarch64\tCustom Discord client\n"
+        )
+        list_json = (
+            '[{"name":"equibop","arch":"aarch64","evr":"3.3.4-1.fc45","repository":"terra"},'
+            '{"name":"equibop","arch":"x86_64","evr":"3.3.4-1.fc45","repository":"terra"},'
+            '{"name":"equibop","arch":"src","evr":"3.3.4-1.fc45","repository":"terra-source"}]'
+        )
+        calls = []
+
+        def fake(args, timeout=180, **kwargs):
+            calls.append(list(args))
+            if "search" in args:
+                return completed(args, 0, search_out, "")
+            return completed(args, 0, list_json, "")
+
+        with patch.object(repo, "subprocess_", fake):
+            rows = repo.search("equibop")
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "equibop")
+        self.assertEqual(rows[0]["repository"], "terra")
+        self.assertEqual(rows[0]["arch"], "x86_64")
+        self.assertEqual(rows[0]["evr"], "3.3.4-1.fc45")
+        self.assertTrue(any("list" in c and "--json" in c for c in calls))
+
+    def test_search_without_list_fallback_keeps_name_and_summary(self):
+        search_out = " equibop.x86_64\tCustom Discord client\n"
+
+        def fake(args, timeout=180, **kwargs):
+            if "search" in args:
+                return completed(args, 0, search_out, "")
+            return completed(args, 1, "", "fail")
+
+        with patch.object(repo, "subprocess_", fake):
+            rows = repo.search("equibop")
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "equibop")
+        self.assertNotIn("repository", rows[0])
+
+    def test_search_emits_one_row_per_origin_label(self):
+        """Fedora+COPR+Terra must not collapse to one origin (chip filters)."""
+        search_out = " cliphist.x86_64\tWayland clipboard manager\n"
+        list_json = (
+            '[{"name":"cliphist","arch":"x86_64","evr":"0.7.0-2.fc45","repository":"fedora"},'
+            '{"name":"cliphist","arch":"x86_64","evr":"0.7.0-2.fc45",'
+            '"repository":"copr:copr.fedorainfracloud.org:lionheartp:Hyprland"},'
+            '{"name":"cliphist","arch":"aarch64","evr":"0.7.0-1.fc45","repository":"terra"},'
+            '{"name":"cliphist","arch":"src","evr":"0.7.0-2.fc45","repository":"fedora-source"}]'
+        )
+
+        def fake(args, timeout=180, **kwargs):
+            if "search" in args:
+                return completed(args, 0, search_out, "")
+            return completed(args, 0, list_json, "")
+
+        with patch.object(repo, "subprocess_", fake):
+            rows = repo.search("cliphist")
+
+        labels = sorted(repo.repo_label(r.get("repository", "")) for r in rows)
+        self.assertEqual(labels, ["COPR", "Fedora", "Terra"])
+        copr_row = next(r for r in rows if repo.repo_label(r.get("repository", "")) == "COPR")
+        self.assertEqual(copr_row["arch"], "x86_64")
+        # src rows are skipped
+        self.assertTrue(all(r.get("arch") != "src" for r in rows))
+
+
+class FlathubSearchTests(unittest.TestCase):
+    def test_flathub_search_matches_name_summary_and_dedups(self):
+        from fedora_store import repo as r
+        catalog = [
+            {"app_id": "org.example.Foo", "name": "Visual Studio Code", "summary": "Editor"},
+            {"app_id": "org.example.Bar", "name": "Other", "summary": "Visual studio code compatible"},
+            {"app_id": "org.example.Foo", "name": "Visual Studio Code dup", "summary": "Editor"},
+        ]
+        with patch.object(r, "_flathub_search_api", return_value=[]),              patch.object(r, "flathub_catalog", return_value=catalog),              patch.object(r, "_flathub_metadata", side_effect=lambda ids, limit, locale: [{"app_id": i} for i in ids[:limit]]):
+            rows = r.flathub_search("visual studio code", limit=10)
+        self.assertEqual([x["app_id"] for x in rows], ["org.example.Foo", "org.example.Bar"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,11 @@ FLATHUB_API = "https://flathub.org/api/v2"
 FLATHUB_REPO_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
 GITHUB_RELEASES_URL = "https://api.github.com/repos/InacioPS/fedora-store/releases/latest"
 TERRA_REPO_FILE = Path("/etc/yum.repos.d/terra.repo")
+TERRA_REPO_DIRS = (
+    Path("/etc/yum.repos.d"),
+    Path("/etc/dnf/repos.override.d"),
+)
+TERRA_SECTION = re.compile(r"^\s*\[terra(?:-source|-debuginfo)?\]", re.M)
 _APPSTREAM_CACHE_TTL = 300
 _appstream_cache: dict[str, tuple[float, list[str]]] = {}
 
@@ -41,8 +46,24 @@ def available_on_system() -> bool:
 
 
 def terra_configured() -> bool:
-    """Whether Terra's repository definition already exists on this system."""
-    return TERRA_REPO_FILE.exists()
+    """Whether Terra's repository definition already exists on this system.
+
+    DNF5 ``config-manager addrepo`` may write under ``/etc/dnf/repos.override.d``
+    instead of ``/etc/yum.repos.d/terra.repo``; scan both layouts.
+    """
+    if TERRA_REPO_FILE.exists():
+        return True
+    for directory in TERRA_REPO_DIRS:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.repo")):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if TERRA_SECTION.search(text):
+                return True
+    return False
 
 
 def _run(args: list[str], timeout: int = 180) -> list:
@@ -103,6 +124,11 @@ def refresh_upgrades() -> list[dict]:
         message = (process.stderr or process.stdout or "").strip()
         raise RuntimeError(message or f"dnf returned {process.returncode}")
     return rows
+
+
+def makecache_command() -> list[str]:
+    """Privileged command that refreshes DNF metadata for newly enabled repos."""
+    return ["pkexec", "dnf", "makecache"]
 
 
 def transaction_plan(operation: str, names: list[str]) -> str:
@@ -379,6 +405,13 @@ def local_rpm_metadata(path: str | Path) -> dict[str, str]:
 
 
 def search(term: str, handle: dict | None = None) -> list[dict]:
+    """Search DNF packages by name/summary, attaching repository when known.
+
+    ``dnf search`` omits the repository column, so matched names are enriched
+    via ``dnf list --available --json`` (cache-only). One row is emitted per
+    ``(name, origin label)`` so a package present in Fedora and COPR/Terra is
+    not collapsed to a single origin (source chips filter on that label).
+    """
     process = subprocess_(["dnf", "-C", "search", term], handle=handle)
     if process.returncode not in (0, 1):
         raise RuntimeError((process.stderr or process.stdout or "dnf search falhou").strip())
@@ -394,7 +427,51 @@ def search(term: str, handle: dict | None = None) -> list[dict]:
             continue
         seen.add(name)
         results.append({"name": name, "summary": summary.strip()})
-    return results
+    if not results:
+        return results
+    try:
+        names = sorted(seen)
+        list_process = subprocess_(
+            ["dnf", "-C", "list", "--available", "--json", *names], timeout=60)
+        available = _list_from(list_process.stdout) if list_process.returncode in (0, 1) else []
+    except Exception:
+        available = []
+    # Best row per (name, origin label): prefer x86_64/noarch, skip pure src.
+    best: dict[tuple[str, str], dict] = {}
+    for row in available:
+        name = row.get("name")
+        if name not in seen:
+            continue
+        arch = str(row.get("arch", ""))
+        if arch == "src":
+            continue
+        repo_id = str(row.get("repository", ""))
+        label = repo_label(repo_id)
+        arch_score = 0 if arch in ("x86_64", "noarch") else 1
+        src_score = 0 if not repo_id.endswith(("-source", "-debuginfo")) else 1
+        score = (arch_score, src_score)
+        key = (name, label)
+        current = best.get(key)
+        if current is None or score < current["_score"]:
+            best[key] = {**row, "_score": score}
+    expanded: list[dict] = []
+    for result in results:
+        name = result["name"]
+        matches = [row for (n, _label), row in best.items() if n == name]
+        if not matches:
+            expanded.append(result)
+            continue
+        matches.sort(key=lambda r: (0 if str(r.get("arch")) in ("x86_64", "noarch") else 1,
+                                   str(r.get("repository", ""))))
+        for match_row in matches:
+            expanded.append({
+                "name": name,
+                "summary": result["summary"],
+                "repository": match_row.get("repository", ""),
+                "evr": match_row.get("evr", ""),
+                "arch": match_row.get("arch", ""),
+            })
+    return expanded
 
 
 # ---------- Copr APIv3 (public, no authentication) ----------
@@ -462,12 +539,54 @@ def flathub_catalog(limit: int = 48, locale: str = "pt-BR") -> list[dict]:
     return _flathub_metadata(_flathub_appstream_ids("last-updated-at"), limit, locale)
 
 
+def _flathub_search_api(query: str, limit: int, locale: str) -> list[str]:
+    needle = query.strip()
+    if not needle:
+        return []
+    try:
+        body = json.dumps({"query": needle, "hits_per_page": limit}).encode()
+        request = urllib.request.Request(
+            "https://flathub.org/api/v2/search",
+            data=body,
+            headers={"User-Agent": COPR_AGENT, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = json.load(response)
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+        return []
+    hits = data.get("hits") or data.get("results") or []
+    app_ids: list[str] = []
+    for hit in hits if isinstance(hits, list) else []:
+        if not isinstance(hit, dict):
+            continue
+        app_id = str(hit.get("app_id") or hit.get("id") or "").strip()
+        if app_id and app_id not in app_ids:
+            app_ids.append(app_id)
+        if len(app_ids) >= limit:
+            break
+    return app_ids
+
+
 def flathub_search(query: str, limit: int = 48, locale: str = "pt-BR") -> list[dict]:
-    """Find Flathub apps by their canonical IDs, then fetch their display metadata."""
-    app_ids = _flathub_appstream_ids("alphabetical")
+    """Find Flathub apps by text, then fetch their display metadata."""
     needle = query.casefold().strip()
-    matches = [app_id for app_id in app_ids if isinstance(app_id, str) and needle in app_id.casefold()]
-    return _flathub_metadata(matches, limit, locale)
+    if not needle:
+        return []
+    app_ids = _flathub_search_api(needle, limit, locale)
+    if not app_ids:
+        catalog = flathub_catalog(limit=200, locale=locale)
+        terms = [t for t in needle.split() if t]
+        for app in catalog:
+            app_id = str(app.get("app_id") or "")
+            name = str(app.get("name") or "").casefold()
+            summary = str(app.get("summary") or "").casefold()
+            haystack = " ".join((app_id.casefold(), name, summary))
+            if needle in haystack or (terms and all(t in haystack for t in terms)):
+                if app_id and app_id not in app_ids:
+                    app_ids.append(app_id)
+            if len(app_ids) >= limit:
+                break
+    return _flathub_metadata(app_ids, limit, locale)
 
 
 def download_icon(url: str, timeout: int = 15) -> bytes:
@@ -673,22 +792,33 @@ def first_icon(theme_has_icon, name: str, fallback: str = "application-x-executa
 
 
 def fancy_app_filter(packages: list[dict], limit: int | None = 48) -> list[dict]:
-    """Return end-user packages, optionally capped for incremental presentation."""
+    """Return end-user packages, optionally capped for incremental presentation.
+
+    Groups by display name and origin label so a Terra/COPR build is never
+    dropped in favour of a same-named Fedora package (origin stays explicit).
+    """
     bad_suffix = re.compile(r"(-devel|-static|-doc(s)?|-langpack|-libs\d*|-data|-plugins?|-lib|"
                             r"-selinux|-debug|-source|-gtest|-gobject|-arch|-wine)$")
     boring_names = ("fonts", "kernel", "python3", "golang", "perl-", "php", "ruby",
                     "nodejs", "mesa-", "debug", "i686", "headers", "javadoc", "warzone")
-    grouped: dict[str, dict] = {}
+    grouped: dict[tuple[str, str], dict] = {}
     for package in packages:
         name = package["name"]
         if any(signal in name.casefold() for signal in boring_names):
             continue
         base = bad_suffix.sub("", name) or name
-        slot = grouped.get(base)
+        label = repo_label(package.get("repository", ""))
+        key = (base, label)
+        slot = grouped.get(key)
         if slot is None:
-            grouped[base] = {"name": base, "version": package["evr"], "arch": package["arch"], "repository": package["repository"]}
+            grouped[key] = {
+                "name": base,
+                "version": package["evr"],
+                "arch": package["arch"],
+                "repository": package["repository"],
+            }
         elif package["arch"] == "x86_64":
-            grouped[base]["arch"] = "x86_64"
+            slot["arch"] = "x86_64"
         elif slot["arch"] != "x86_64":
             slot["arch"] = package["arch"]
     result = list(grouped.values())
